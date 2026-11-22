@@ -34,6 +34,7 @@ sol! {
     function split(bytes31 conditionId, uint256 amount);
     function merge(bytes31 conditionId, uint256 amount);
     function redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount);
+    function convert(bytes29 eventId, uint16 conditionIndex, uint256 amount);
 
     function splitPosition(
         address collateralToken,
@@ -57,6 +58,8 @@ sol! {
         bytes32 conditionId,
         uint256[] indexSets
     );
+
+    function convertPositions(bytes32 marketId, uint256 indexSet, uint256 amount);
 }
 
 const PARENT_COLLECTION_ID: B256 = B256::ZERO;
@@ -252,6 +255,42 @@ pub fn encode_redeem_position_v2(
             .abi_encode(),
         ),
     })
+}
+
+pub(super) fn encode_convert_positions_ctf(
+    market_id: B256,
+    index_set: U256,
+    amount: U256,
+) -> PositionCall {
+    PositionCall {
+        target: NEG_RISK_CTF_COLLATERAL_ADAPTER,
+        data: Bytes::from(
+            convertPositionsCall {
+                marketId: market_id,
+                indexSet: index_set,
+                amount,
+            }
+            .abi_encode(),
+        ),
+    }
+}
+
+pub(super) fn encode_convert_positions_v2(
+    event_id: FixedBytes<29>,
+    condition_index: u16,
+    amount: U256,
+) -> PositionCall {
+    PositionCall {
+        target: ROUTER,
+        data: Bytes::from(
+            convertCall {
+                eventId: event_id,
+                conditionIndex: condition_index,
+                amount,
+            }
+            .abi_encode(),
+        ),
+    }
 }
 
 pub(super) fn parse_condition_id_v2(condition_id: &str) -> Result<FixedBytes<31>> {

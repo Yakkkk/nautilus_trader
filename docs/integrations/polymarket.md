@@ -14,7 +14,7 @@ covers market data, trade execution, session key administration, and Deposit Wal
 
 The adapter supports market data and resolution for Conditional Tokens Framework (CTF) markets with
 protocol `v1` and Protocol V2 markets with protocol `v2`. Execution and account reconciliation support both
-protocols. Deposit Wallet split, merge, and redeem support both protocols. Market protocol is separate
+protocols. Deposit Wallet split, merge, convert, and redeem support both protocols. Market protocol is separate
 from CLOB service version `2` and the `CTFExchangeV2` signed order structure.
 
 The market's explicit `version` selects `clobTokenIds` (JSON text) for `v1` or `positionIds` (an array of
@@ -355,7 +355,7 @@ client requires them only for [PolyBolt reference-price subscriptions](#polybolt
 
 ### Relayer credentials
 
-Deposit Wallet approvals, split, merge, and redeem operations require a Relayer API key. Create one under
+Deposit Wallet approvals and split, merge, convert, and redeem operations require a Relayer API key. Create one under
 Settings > API Keys > Relayer API Keys, as described in
 [Connect your account](https://docs.polymarket.com/trading/wallets-auth#connect-your-account), then set:
 
@@ -550,15 +550,17 @@ that authorization remains active.
 ## Position operations
 
 `PolymarketPositionClient` splits pUSD into complete outcome-token sets, merges complete sets back
-to pUSD, and redeems resolved CTF and V2 positions. It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances),
-which Relayer policy blocks for bounded Deposit Wallet limits.
+to pUSD, converts NO positions within a NegRisk event, and redeems resolved CTF and V2 positions.
+It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances), which Relayer
+policy blocks for bounded Deposit Wallet limits.
 The client supports Deposit Wallet (`PolymarketSignatureType::Poly1271`) only. Safe, Proxy, and EOA paths are not available. The client does not deploy wallets, batch
-unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products are unsupported.
+unrelated calls, size a merge to `"max"`, or redeem positions automatically. V2 conversion accepts
+exactly one condition per call. Combo products are unsupported.
 
 ### Inputs and approvals
 
-Each split, merge, or redeem call verifies the public CLOB market's explicit protocol, condition ID,
-and `neg_risk` value.
+Each split, merge, convert, or redeem call verifies the public CLOB market's explicit protocol,
+condition ID, and `neg_risk` value.
 CTF calls use the standard or negative-risk collateral adapter. V2 calls use
 [Router and PositionManager](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations)
 with verified binary or negative-risk position IDs. Callers do not supply contract addresses.
@@ -567,6 +569,17 @@ with verified binary or negative-risk position IDs. Callers do not supply contra
   31-byte IDs or 32-byte IDs with a zero final byte. Nonzero padding is rejected before narrowing.
 - **Split and merge amounts**: Positive pUSD decimals exactly representable at six decimal places, with no
   rounding. Amounts use pUSD units, never base units. `"max"` is not accepted.
+- **Conversion conditions and amount**: A nonempty list of unique, valid condition IDs from one
+  protocol, plus a positive share amount exactly representable at six decimal places. The amount is
+  consumed from each selected NO condition. Duplicate IDs are rejected after canonical
+  normalization.
+- **CTF conversion**: All conditions must belong to the same NegRisk event. The client verifies the
+  CLOB question and market IDs against the legacy Neg Risk Adapter's on-chain question count,
+  canonical condition ID, and NO position IDs. It does not require the markets to be open.
+- **V2 conversion**: Exactly one NegRisk module `2` condition is accepted. The client derives the
+  event and big-endian condition index from the condition ID and requires the index to be within
+  the event arity, including the synthetic Other condition at the arity index. Synthetic Other is
+  an input only when the complete condition ID has a verifiable CLOB market source.
 - **CTF redemption**: `redeem_positions(condition_id)` redeems both binary index sets `[1, 2]` without
   an amount argument.
 - **V2 redemption**: `redeem_position(condition_id, outcome_index, amount)` redeems an explicit positive
@@ -609,10 +622,10 @@ an individual condition-resolution event. Refresh wallet balances after confirma
 
 **Approvals are not submitted automatically.** Grant them from the Deposit Wallet before submitting:
 
-| Operation       | CTF collateral adapter approval       | V2 Router approval                 |
-| --------------- | ------------------------------------- | ---------------------------------- |
-| Split           | Spend the wallet's pUSD.              | Spend the wallet's pUSD.           |
-| Merge or redeem | Act as a Conditional Tokens operator. | Act as a PositionManager operator. |
+| Operation                 | CTF collateral adapter approval       | V2 Router approval                 |
+| ------------------------- | ------------------------------------- | ---------------------------------- |
+| Split                     | Spend the wallet's pUSD.              | Spend the wallet's pUSD.           |
+| Merge, convert, or redeem | Act as a Conditional Tokens operator. | Act as a PositionManager operator. |
 
 V2 calls check balances and Router permissions on the Deposit Wallet holding the assets before submission.
 Merge checks both outcome balances. CTF and ExchangeV3 trading approvals do not authorize Router.
@@ -666,6 +679,43 @@ After a successful Relayer submission, each method returns a `PolymarketPosition
 Call `wait()` once to poll until a `PolymarketPositionOutcome` is available.
 A second `wait()` on the same Python handle raises. The
 handle retains its `transaction_id` after waiting starts, including after cancellation or an error.
+
+### Convert NegRisk positions
+
+`convert_positions(condition_ids, amount)` converts NO shares into YES shares for the other
+conditions in a NegRisk event. The amount applies to every selected condition; it is not a total or
+a maximum. Conversion checks all selected NO balances before submission.
+
+For CTF, one request can select multiple conditions from the same event. The selected conditions are
+encoded as an on-chain bitmap and submitted once through `NegRiskCtfCollateralAdapter`. The
+complementary YES positions are subject to the adapter's normal conversion fee. When more than one
+NO condition is selected, the adapter can also return pUSD collateral according to its standard
+fee and output behavior.
+
+For V2, one request can select exactly one condition and submits one `Router.convert` call. The
+Router returns YES positions for every other condition in the event, including a synthetic Other
+condition that CLOB may not display. A synthetic Other condition is eligible as an input only when
+its complete condition ID resolves through CLOB market metadata and its NO token matches the derived
+position ID. V2 conversion does not compose a merge or split multiple requests, and multiple
+conditions are rejected before signing.
+
+The following example converts two CTF conditions from the same event:
+
+```rust tab="Rust"
+let ctf_condition_a = "0x1111111111111111111111111111111111111111111111111111111111111111";
+let ctf_condition_b = "0x2222222222222222222222222222222222222222222222222222222222222222";
+let transaction = client
+    .convert_positions(&[ctf_condition_a, ctf_condition_b], Decimal::new(5, 0))
+    .await?;
+let outcome = transaction.wait().await?;
+```
+
+```python tab="Python"
+ctf_condition_a = "0x" + "11" * 32
+ctf_condition_b = "0x" + "22" * 32
+transaction = await client.convert_positions([ctf_condition_a, ctf_condition_b], Decimal("5"))
+outcome = await transaction.wait()
+```
 
 ### Outcomes and errors
 

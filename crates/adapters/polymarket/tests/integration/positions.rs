@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Integration tests for Deposit Wallet split, merge, and redeem operations.
+//! Integration tests for Deposit Wallet position operations.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 
+use alloy_primitives::U256;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -58,6 +59,18 @@ const TEST_DEPOSIT_WALLET: &str = "0x1111111111111111111111111111111111111111";
 const CONDITION_ID: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const CONDITION_ID_2: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
+const CTF_CONVERT_MARKET: &str =
+    "0x2c3d7e0eee6f058be3006baabf0d54a07da254ba47fe6e3e095e7990c7814700";
+const CTF_CONVERT_MARKET_A: &str =
+    "0xc8f1cf5d4f26e0fd9c8fe89f2a7b3263b902cf14fde7bfccef525753bb492e47";
+const CTF_CONVERT_MARKET_B: &str =
+    "0xe39adea057926dc197fe30a441f57a340b2a232d5a687010f78bba9b6e02620f";
+const LEGACY_NEG_RISK_ADAPTER: &str = "0xd91e80cf2e7be2e162c6513ced06f1dd0da35296";
+const CTF_LEDGER: &str = "0x4d97dcd97ec945f40cf65f87097ace5ea0476045";
+const V2_CONVERT_EVENT: &str = "0x021684ae86374010cfed626c67afaf1023000c00000000000000000000";
+
+type RpcFixtures = HashMap<(String, String), String>;
+
 #[derive(Clone)]
 struct TestServerState {
     wallet: Arc<tokio::sync::Mutex<String>>,
@@ -81,6 +94,7 @@ struct TestServerState {
     poll_statuses: Arc<tokio::sync::Mutex<VecDeque<StatusCode>>>,
     market_requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     rpc_reads: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    rpc_fixtures: Arc<tokio::sync::Mutex<RpcFixtures>>,
     collateral_balance: Arc<tokio::sync::Mutex<u64>>,
     router_allowance: Arc<tokio::sync::Mutex<u64>>,
     router_operator: Arc<tokio::sync::Mutex<bool>>,
@@ -122,6 +136,7 @@ impl Default for TestServerState {
             poll_statuses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             market_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             rpc_reads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            rpc_fixtures: Arc::default(),
             collateral_balance: Arc::new(tokio::sync::Mutex::new(4_000_001)),
             router_allowance: Arc::new(tokio::sync::Mutex::new(3_000_002)),
             router_operator: Arc::new(tokio::sync::Mutex::new(true)),
@@ -263,13 +278,330 @@ fn position_client(addr: &SocketAddr) -> PolymarketPositionClient {
     .with_poll_interval(Duration::from_millis(10))
 }
 
+fn rpc_selector(signature: &str) -> String {
+    let hash = alloy_primitives::keccak256(signature.as_bytes());
+    format!("0x{}", alloy_primitives::hex::encode(&hash[..4]))
+}
+
+fn v2_conversion_market(index: u16) -> Value {
+    let condition = format!("{V2_CONVERT_EVENT}{index:04x}00");
+    let yes = U256::from_str_radix(&condition[2..], 16).unwrap();
+    json!({
+        "version": "v2", "condition_id": condition, "closed": false, "neg_risk": true,
+        "tokens": [
+            {"token_id": yes.to_string(), "outcome": "Yes", "winner": false},
+            {"token_id": (yes + U256::from(1u8)).to_string(), "outcome": "No", "winner": false},
+        ],
+    })
+}
+
+#[rstest]
+#[case("valid")]
+#[case("single")]
+#[case("v2_looking_ctf")]
+#[case("second_no_insufficient")]
+#[case("missing_operator")]
+#[case("wrong_owner")]
+#[case("question_mismatch")]
+#[case("question_out_of_range")]
+#[case("no_token_mismatch")]
+#[case("different_event")]
+#[case("duplicate")]
+#[tokio::test]
+async fn test_convert_ctf_compiles_same_event_bitmask_or_submits_nothing(#[case] scenario: &str) {
+    let state = TestServerState::default();
+    *state.collateral_balance.lock().await = 0;
+    *state.router_allowance.lock().await = 0;
+    let addr = start_mock_server(state.clone()).await;
+    let holder = wallet_address(&addr);
+    let adapter = format!("{NEG_RISK_CTF_COLLATERAL_ADAPTER:x}");
+    let v2_looking_condition = format!("{V2_CONVERT_EVENT}000400");
+    let mut rpc = state.rpc_fixtures.lock().await;
+    rpc.insert(
+        (
+            LEGACY_NEG_RISK_ADAPTER.to_string(),
+            format!(
+                "{}{}",
+                rpc_selector("getQuestionCount(bytes32)"),
+                &CTF_CONVERT_MARKET[2..]
+            ),
+        ),
+        format!(
+            "0x{:064x}",
+            if scenario == "question_out_of_range" {
+                7
+            } else {
+                8
+            }
+        ),
+    );
+    rpc.insert(
+        (
+            CTF_LEDGER.to_string(),
+            format!("0xe985e9c5{:0>64}{adapter:0>64}", &holder[2..]),
+        ),
+        format!("0x{:064x}", u8::from(scenario != "missing_operator")),
+    );
+
+    let mut markets = state.market_responses.lock().await;
+
+    for (index, condition, yes, no) in [
+        (
+            5u8,
+            CTF_CONVERT_MARKET_A,
+            "60590045489347122735554346200880179420435533609307820342798544098823516727807",
+            "76005700027045000587004110133818166617024719626220722682005164003117993034812",
+        ),
+        (
+            7u8,
+            CTF_CONVERT_MARKET_B,
+            "57761428076807364758801249497410455358987881775226117256631754592198558850468",
+            "64300336035644500626313522990854070672468621241744347587785777226296613235598",
+        ),
+    ] {
+        let condition = if scenario == "v2_looking_ctf" && index == 5 {
+            v2_looking_condition.as_str()
+        } else {
+            condition
+        };
+        let market = if index == 7 && scenario == "different_event" {
+            CONDITION_ID
+        } else {
+            CTF_CONVERT_MARKET
+        };
+        let market = format!("{}00", &market[..64]);
+        let question = format!("{}{index:02x}", &market[..64]);
+        markets.push_back((
+            json!({
+                "version": "v1", "condition_id": condition, "closed": true, "neg_risk": true,
+                "neg_risk_market_id": market, "question_id": question,
+                "tokens": [
+                    {"token_id": yes, "outcome": "Yes", "winner": false},
+                    {"token_id": no, "outcome": "No", "winner": false},
+                ],
+            }),
+            Duration::ZERO,
+        ));
+        let linked_condition = if index == 7 && scenario == "question_mismatch" {
+            CTF_CONVERT_MARKET_A
+        } else {
+            condition
+        };
+        rpc.insert(
+            (
+                LEGACY_NEG_RISK_ADAPTER.to_string(),
+                format!(
+                    "{}{}",
+                    rpc_selector("getConditionId(bytes32)"),
+                    &question[2..]
+                ),
+            ),
+            linked_condition.to_string(),
+        );
+        let no = U256::from_str_radix(no, 10).unwrap();
+        let chain_no = if index == 7 && scenario == "no_token_mismatch" {
+            no + U256::from(1u8)
+        } else {
+            no
+        };
+        rpc.insert(
+            (
+                LEGACY_NEG_RISK_ADAPTER.to_string(),
+                format!(
+                    "{}{}{:064x}",
+                    rpc_selector("getPositionId(bytes32,bool)"),
+                    &question[2..],
+                    0
+                ),
+            ),
+            format!("0x{chain_no:064x}"),
+        );
+        let balance = if index == 7 && scenario == "second_no_insufficient" {
+            1_234_566
+        } else {
+            1_234_567
+        };
+        rpc.insert(
+            (
+                CTF_LEDGER.to_string(),
+                format!("0x00fdd58e{:0>64}{no:064x}", &holder[2..]),
+            ),
+            format!("0x{balance:064x}"),
+        );
+    }
+    drop(markets);
+    drop(rpc);
+
+    if scenario == "wrong_owner" {
+        *state.owner.lock().await = "0x2222222222222222222222222222222222222222".into();
+    }
+    let duplicate = format!("0x{}", CTF_CONVERT_MARKET_A[2..].to_ascii_uppercase());
+    let second = if scenario == "duplicate" {
+        let mut markets = state.market_responses.lock().await;
+        let first = markets.front().unwrap().clone();
+        markets[1] = first;
+        duplicate.as_str()
+    } else {
+        CTF_CONVERT_MARKET_B
+    };
+    let first = if scenario == "v2_looking_ctf" {
+        v2_looking_condition.as_str()
+    } else {
+        CTF_CONVERT_MARKET_A
+    };
+    let condition_ids = [first, second];
+    let is_single = matches!(scenario, "single" | "v2_looking_ctf");
+    let result = position_client(&addr)
+        .convert_positions(
+            if is_single {
+                &condition_ids[..1]
+            } else {
+                &condition_ids
+            },
+            dec!(1.234567),
+        )
+        .await;
+
+    if !matches!(scenario, "valid" | "single" | "v2_looking_ctf") {
+        assert!(matches!(result, Err(Error::BadRequest(_))), "{result:?}");
+        if scenario == "different_event" {
+            assert!(result.unwrap_err().to_string().contains("same"));
+            assert!(state.rpc_reads.lock().await.is_empty());
+        }
+        assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+        return;
+    }
+
+    let submit = state.last_submit.lock().await.clone().unwrap();
+    let bitmap = if is_single { 0x20 } else { 0xa0 };
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 1);
+    assert_eq!(submit["nonce"], "7");
+
+    if scenario == "v2_looking_ctf" {
+        assert_eq!(*state.market_requests.lock().await, [v2_looking_condition]);
+    }
+
+    assert_eq!(
+        submit["depositWalletParams"]["calls"],
+        json!([{
+            "target": format!("{NEG_RISK_CTF_COLLATERAL_ADAPTER:#x}"),
+            "value": "0",
+            "data": format!("0xc64748c4{}{:064x}{:064x}", &CTF_CONVERT_MARKET[2..], bitmap, 1_234_567),
+        }])
+    );
+    assert!(matches!(
+        result.unwrap().wait().await.unwrap(),
+        PolymarketPositionOutcome::Confirmed { .. }
+    ));
+}
+
+#[rstest]
+#[case("valid")]
+#[case("listed_synthetic_other")]
+#[case("multiple")]
+#[case("outside_event")]
+#[case("missing_operator")]
+#[case("swapped_outcome_labels")]
+#[tokio::test]
+async fn test_convert_v2_uses_only_native_no_conversion(#[case] scenario: &str) {
+    let state = TestServerState::default();
+    let index = match scenario {
+        "listed_synthetic_other" => 12,
+        "outside_event" => 13,
+        _ => 4,
+    };
+    let mut market = v2_conversion_market(index);
+    if scenario == "swapped_outcome_labels" {
+        market["tokens"][0]["outcome"] = json!("No");
+        market["tokens"][1]["outcome"] = json!("Yes");
+    }
+    let condition = market["condition_id"].as_str().unwrap().to_string();
+    let native = &condition[..64];
+    *state.market.lock().await = market;
+    *state.collateral_balance.lock().await = 0;
+    *state.router_allowance.lock().await = 0;
+    *state.position_balances.lock().await = [0, 1_000_004];
+    if scenario == "missing_operator" {
+        *state.router_operator.lock().await = false;
+    }
+    let second = v2_conversion_market(7)["condition_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let conditions = match scenario {
+        "multiple" => vec![native, second.as_str()],
+        _ => vec![native],
+    };
+    let addr = start_mock_server(state.clone()).await;
+    let result = position_client(&addr)
+        .convert_positions(&conditions, dec!(1.000004))
+        .await;
+
+    if !matches!(scenario, "valid" | "listed_synthetic_other") {
+        assert!(matches!(result, Err(Error::BadRequest(_))), "{result:?}");
+        if scenario == "multiple" {
+            assert!(result.unwrap_err().to_string().contains("exactly one"));
+            assert_eq!(*state.market_requests.lock().await, [condition]);
+            assert!(state.rpc_reads.lock().await.is_empty());
+        } else if scenario == "swapped_outcome_labels" {
+            assert!(state.rpc_reads.lock().await.is_empty());
+        }
+        assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+        return;
+    }
+
+    let submit = state.last_submit.lock().await.clone().unwrap();
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 1);
+    assert_eq!(
+        submit["depositWalletParams"]["calls"],
+        json!([{
+            "target": format!("{ROUTER:#x}"),
+            "value": "0",
+            "data": format!("0x9380f1c8{:0<64}{index:064x}{:064x}", &V2_CONVERT_EVENT[2..], 1_000_004),
+        }])
+    );
+    assert!(matches!(
+        result.unwrap().wait().await.unwrap(),
+        PolymarketPositionOutcome::Confirmed { .. }
+    ));
+}
+
+#[rstest]
+#[case("empty")]
+#[case("zero")]
+#[case("inexact")]
+#[case("nonhex")]
+#[tokio::test]
+async fn test_convert_rejects_invalid_input_without_requests(#[case] scenario: &str) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let nonhex_condition = format!("0x{}", "zz".repeat(32));
+    let nonhex_conditions = [nonhex_condition.as_str()];
+    let (conditions, amount): (&[&str], _) = match scenario {
+        "empty" => (&[], dec!(1)),
+        "zero" => (&[CTF_CONVERT_MARKET_A], dec!(0)),
+        "inexact" => (&[CTF_CONVERT_MARKET_A], dec!(1.0000001)),
+        "nonhex" => (&nonhex_conditions, dec!(1)),
+        _ => unreachable!(),
+    };
+
+    let result = position_client(&addr)
+        .convert_positions(conditions, amount)
+        .await;
+
+    assert!(matches!(result, Err(Error::BadRequest(_))), "{result:?}");
+    assert!(state.market_requests.lock().await.is_empty());
+    assert!(state.rpc_reads.lock().await.is_empty());
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+}
+
 #[rstest]
 #[case(None)]
 #[case(Some("unknown"))]
 #[tokio::test]
 async fn test_position_operations_refuse_unsupported_protocol(
     #[case] version: Option<&str>,
-    #[values("split", "merge", "redeem")] operation: &str,
+    #[values("split", "merge", "redeem", "convert")] operation: &str,
 ) {
     let state = TestServerState::default();
     let mut market = market_json(true);
@@ -286,6 +618,7 @@ async fn test_position_operations_refuse_unsupported_protocol(
         "split" => client.split_position(CONDITION_ID, dec!(1)).await,
         "merge" => client.merge_positions(CONDITION_ID, dec!(1)).await,
         "redeem" => client.redeem_positions(CONDITION_ID).await,
+        "convert" => client.convert_positions(&[CONDITION_ID], dec!(1)).await,
         _ => unreachable!(),
     };
 
@@ -979,6 +1312,13 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
         state.rpc_code.lock().await.clone()
     } else {
         let data = body["params"][0]["data"].as_str().unwrap();
+        let target = body["params"][0]["to"].as_str().unwrap();
+        let key = (target.to_string(), data.to_string());
+
+        if let Some(result) = state.rpc_fixtures.lock().await.get(&key) {
+            return Json(json!({"jsonrpc": "2.0", "id": 1, "result": result}));
+        }
+
         if let Some(response) = position_rpc_response(&state, data).await {
             return Json(response);
         }
@@ -1734,8 +2074,8 @@ async fn test_v2_redemption_refuses_ctf_market() {
 #[cfg(feature = "python")]
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_python_redemption_arguments_reach_wallet_submission(
-    #[values("v2", "list", "tuple")] input: &str,
+async fn test_python_position_arguments_reach_wallet_submission(
+    #[values("v2", "list", "tuple", "convert")] input: &str,
 ) {
     use pyo3::{
         Python,
@@ -1743,10 +2083,10 @@ async fn test_python_redemption_arguments_reach_wallet_submission(
     };
 
     let state = TestServerState::default();
-    let market = if input == "v2" {
-        market_v2_json(1)
-    } else {
-        market_json(false)
+    let market = match input {
+        "v2" => market_v2_json(1),
+        "convert" => v2_conversion_market(4),
+        _ => market_json(false),
     };
     let condition = market["condition_id"].as_str().unwrap().to_string();
     *state.market.lock().await = market;
@@ -1769,6 +2109,8 @@ async def check():
     client = polymarket.PolymarketPositionClient(private_key=private_key, funder=wallet, relayer_api_key='dummy-key', relayer_api_key_address=signer, base_url_relayer=url, base_url_clob=url, base_url_rpc=url, timeout_secs=2)
     if input == 'v2':
         tx = await client.redeem_position(condition, 1, Decimal('0.123457'))
+    elif input == 'convert':
+        tx = await client.convert_positions([condition], Decimal('0.123457'))
     else:
         try:
             await client.redeem_positions_batch([])
@@ -1788,20 +2130,39 @@ asyncio.run(check())", Some(&locals), Some(&locals)).unwrap();
 
     let submit = state.last_submit.lock().await.clone().unwrap();
 
-    let expected = if input == "v2" {
+    let expected_data = if input == "convert" {
+        format!(
+            "0x9380f1c8{:0<64}{:064x}{:064x}",
+            &V2_CONVERT_EVENT[2..],
+            4,
+            123_457
+        )
+    } else if input == "v2" {
         nautilus_polymarket::positions::calldata::encode_redeem_position_v2(
             &condition,
             1,
             dec!(0.123457),
         )
+        .unwrap()
+        .data
+        .to_string()
     } else {
         nautilus_polymarket::positions::calldata::encode_redeem_positions(&condition, false)
+            .unwrap()
+            .data
+            .to_string()
     };
-    let expected_data = expected.unwrap().data.to_string();
     let calls = submit["depositWalletParams"]["calls"].as_array().unwrap();
     assert_eq!(calls[0]["data"], expected_data);
     assert_eq!(state.submit_count.load(Ordering::Acquire), 1);
-    assert_eq!(calls.len(), if input == "v2" { 1 } else { 2 });
+    assert_eq!(
+        calls.len(),
+        if matches!(input, "v2" | "convert") {
+            1
+        } else {
+            2
+        }
+    );
 }
 
 fn market_v2_json(module: u8) -> Value {

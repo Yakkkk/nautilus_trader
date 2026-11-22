@@ -29,7 +29,7 @@ use crate::{
     },
 };
 
-/// Terminal result of a Polymarket split, merge, or redeem operation.
+/// Terminal result of a Polymarket split, merge, convert, or redeem operation.
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionOutcome",
@@ -155,7 +155,7 @@ impl From<PolymarketPositionTransaction> for PyPolymarketPositionTransaction {
     }
 }
 
-/// Deposit Wallet client for split, merge, and redeem position operations.
+/// Deposit Wallet client for split, merge, convert, and redeem position operations.
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionClient"
@@ -304,6 +304,27 @@ impl PyPolymarketPositionClient {
         })
     }
 
+    /// Converts exact NO share amounts in one NegRisk event.
+    ///
+    /// CTF accepts multiple conditions and can return pUSD after the market's conversion fee.
+    /// V2 accepts exactly one condition.
+    fn convert_positions<'py>(
+        &self,
+        py: Python<'py>,
+        condition_ids: Vec<String>,
+        #[pyo3(from_py_with = extract_amount)] amount: Decimal,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let condition_ids = condition_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let tx = inner
+                .convert_positions(&condition_ids, amount)
+                .await
+                .map_err(to_pyvalue_err)?;
+            Ok(PyPolymarketPositionTransaction::from(tx))
+        })
+    }
+
     /// Redeems an explicit six-decimal share amount of V2 outcome index `0` or `1`.
     ///
     /// The index is the position ID's final byte, independent of CLOB token-array order.
@@ -378,6 +399,7 @@ mod tests {
     #[rstest]
     #[case("split_position")]
     #[case("merge_positions")]
+    #[case("convert_positions")]
     #[case("redeem_position")]
     fn test_position_amount_rejects_rounding(#[case] method: &str) {
         Python::initialize();
@@ -413,11 +435,12 @@ mod tests {
                 .call1(("1.00000000000000000000000000001",))
                 .unwrap();
             let args = PyDict::new(py);
-            args.set_item(
-                "condition_id",
-                "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            )
-            .unwrap();
+            let condition_id = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+            if method == "convert_positions" {
+                args.set_item("condition_ids", vec![condition_id]).unwrap();
+            } else {
+                args.set_item("condition_id", condition_id).unwrap();
+            }
             args.set_item("amount", amount).unwrap();
             if method == "redeem_position" {
                 args.set_item("outcome_index", 1).unwrap();

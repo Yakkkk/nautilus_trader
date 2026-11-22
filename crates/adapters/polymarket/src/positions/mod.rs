@@ -13,11 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Deposit Wallet split, merge, and redeem operations for Polymarket positions.
+//! Deposit Wallet split, merge, convert, and redeem operations for Polymarket positions.
 
 pub mod amounts;
 pub mod calldata;
 
+mod convert;
 mod wallet;
 
 use std::{
@@ -49,6 +50,7 @@ use crate::{
     http::{
         clob::PolymarketClobPublicClient,
         error::{Error, Result},
+        models::ClobMarketResponse,
         relayer::{
             PolymarketRelayerHttpClient, RelayerTransaction, RelayerTransactionState,
             RelayerWalletSubmit,
@@ -149,7 +151,7 @@ impl PolymarketPositionTransaction {
     }
 }
 
-/// Deposit Wallet client for split, merge, and redeem position operations.
+/// Deposit Wallet client for split, merge, convert, and redeem position operations.
 #[derive(Debug)]
 pub struct PolymarketPositionClient {
     signer: OrderSigner,
@@ -306,6 +308,26 @@ impl PolymarketPositionClient {
         self.submit_call(call, "Merge positions").await
     }
 
+    /// Converts `amount` NO shares per condition into the complementary YES positions.
+    ///
+    /// All conditions must belong to the same NegRisk event. CTF accepts multiple conditions
+    /// and can return pUSD; both types of output are subject to the market's conversion fee.
+    /// V2 accepts exactly one condition. `amount` is an exact six-decimal input share amount.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the inputs or market metadata are invalid, the Deposit Wallet is not
+    /// owned by the signer, NO balances or operator permissions are insufficient, or Relayer
+    /// submission is rejected or ambiguous.
+    pub async fn convert_positions(
+        &self,
+        condition_ids: &[&str],
+        amount: Decimal,
+    ) -> Result<PolymarketPositionTransaction> {
+        let call = self.prepare_conversion(condition_ids, amount).await?;
+        self.submit_call(call, "Convert positions").await
+    }
+
     /// Redeems both CTF binary outcome balances for a resolved market.
     ///
     /// # Errors
@@ -420,6 +442,14 @@ impl PolymarketPositionClient {
     }
 
     async fn market(&self, condition_id: &str) -> Result<PositionMarket> {
+        let (market, _) = self.market_with_metadata(condition_id).await?;
+        Ok(market)
+    }
+
+    async fn market_with_metadata(
+        &self,
+        condition_id: &str,
+    ) -> Result<(PositionMarket, ClobMarketResponse)> {
         let query = if condition_id.len() == 64 {
             let native = parse_condition_id_v2(condition_id)?;
             format!("{native:#x}00")
@@ -446,7 +476,7 @@ impl PolymarketPositionClient {
                 ));
             }
 
-            return Ok(PositionMarket::Ctf { neg_risk });
+            return Ok((PositionMarket::Ctf { neg_risk }, market));
         }
 
         let requested = parse_condition_id_v2(condition_id)?;
@@ -488,7 +518,7 @@ impl PolymarketPositionClient {
             }
         }
 
-        Ok(PositionMarket::V2 { position_ids })
+        Ok((PositionMarket::V2 { position_ids }, market))
     }
 
     async fn submit_call(

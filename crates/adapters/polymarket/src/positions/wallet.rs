@@ -13,12 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Polygon reads for Deposit Wallet identity and V2 position operations.
+//! Polygon reads for Deposit Wallet identity and position operations.
 
 use std::{collections::HashMap, fmt::Debug};
 
 use alloy::{sol, sol_types::SolCall};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256, address};
 use nautilus_core::string::secret::REDACTED;
 use nautilus_network::{
     http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
@@ -30,11 +30,13 @@ use serde_json::json;
 use crate::{
     http::error::{Error, Result},
     signing::eip712::{
-        DEPOSIT_WALLET_FACTORY, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
+        CONDITIONAL_TOKENS, DEPOSIT_WALLET_FACTORY, NEG_RISK_CTF_COLLATERAL_ADAPTER,
+        POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
     },
 };
 
 const DEFAULT_RPC_URL: &str = "https://polygon.drpc.org";
+const LEGACY_NEG_RISK_ADAPTER: Address = address!("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296");
 
 sol! {
     function id() external view returns (bytes32);
@@ -48,6 +50,9 @@ sol! {
     interface PositionLedger {
         function balanceOf(address owner, uint256 id) external view returns (uint256);
     }
+    function getQuestionCount(bytes32 marketId) external view returns (uint256);
+    function getConditionId(bytes32 questionId) external view returns (bytes32);
+    function getPositionId(bytes32 questionId, bool outcome) external view returns (uint256);
     function getPayout(uint256 positionId, uint256 amount) external view returns (uint256);
 }
 
@@ -172,38 +177,106 @@ impl WalletVerifier {
         position_ids: &[U256],
         amount: U256,
     ) -> Result<()> {
+        self.verify_ledger_operator(
+            POSITION_MANAGER,
+            owner,
+            ROUTER,
+            "Deposit Wallet must approve Router as a PositionManager operator",
+        )
+        .await?;
+        self.verify_ledger_balances(POSITION_MANAGER, owner, position_ids, amount, |id| {
+            format!("Deposit Wallet has insufficient V2 position balance for {id}")
+        })
+        .await
+    }
+
+    pub(super) async fn verify_ctf_conversion(
+        &self,
+        owner: Address,
+        no_position_ids: &[U256],
+        amount: U256,
+    ) -> Result<()> {
+        self.verify_ledger_operator(
+            CONDITIONAL_TOKENS,
+            owner,
+            NEG_RISK_CTF_COLLATERAL_ADAPTER,
+            "Deposit Wallet must approve the Neg Risk collateral adapter as a Conditional Tokens operator",
+        )
+        .await?;
+        self.verify_ledger_balances(CONDITIONAL_TOKENS, owner, no_position_ids, amount, |id| {
+            format!("Deposit Wallet has insufficient CTF NO position balance for {id}")
+        })
+        .await
+    }
+
+    async fn verify_ledger_operator(
+        &self,
+        ledger: Address,
+        owner: Address,
+        operator: Address,
+        operator_error: &str,
+    ) -> Result<()> {
         let approved = self
-            .read(
-                POSITION_MANAGER,
-                isApprovedForAllCall {
-                    owner,
-                    operator: ROUTER,
-                },
-            )
+            .read(ledger, isApprovedForAllCall { owner, operator })
             .await?;
 
         if !approved {
-            return Err(Error::bad_request(
-                "Deposit Wallet must approve Router as a PositionManager operator",
-            ));
+            return Err(Error::bad_request(operator_error));
         }
 
+        Ok(())
+    }
+
+    async fn verify_ledger_balances(
+        &self,
+        ledger: Address,
+        owner: Address,
+        position_ids: &[U256],
+        amount: U256,
+        balance_error: impl Fn(U256) -> String,
+    ) -> Result<()> {
         for &id in position_ids {
             let balance = self
-                .read(
-                    POSITION_MANAGER,
-                    PositionLedger::balanceOfCall { owner, id },
-                )
+                .read(ledger, PositionLedger::balanceOfCall { owner, id })
                 .await?;
 
             if balance < amount {
-                return Err(Error::bad_request(format!(
-                    "Deposit Wallet has insufficient V2 position balance for {id}"
-                )));
+                return Err(Error::bad_request(balance_error(id)));
             }
         }
 
         Ok(())
+    }
+
+    pub(super) async fn neg_risk_question_count(&self, market_id: B256) -> Result<U256> {
+        self.read(
+            LEGACY_NEG_RISK_ADAPTER,
+            getQuestionCountCall {
+                marketId: market_id,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn neg_risk_condition_id(&self, question_id: B256) -> Result<B256> {
+        self.read(
+            LEGACY_NEG_RISK_ADAPTER,
+            getConditionIdCall {
+                questionId: question_id,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn neg_risk_no_position_id(&self, question_id: B256) -> Result<U256> {
+        self.read(
+            LEGACY_NEG_RISK_ADAPTER,
+            getPositionIdCall {
+                questionId: question_id,
+                outcome: false,
+            },
+        )
+        .await
     }
 
     pub(super) async fn payout(&self, position_id: U256, amount: U256) -> Result<U256> {
