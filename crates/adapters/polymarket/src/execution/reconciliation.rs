@@ -1297,7 +1297,7 @@ fn build_position_report_from_reportable_position(
             ts_init,
             None,
             None,
-            position.avg_price,
+            position.avg_price.filter(|price| *price > Decimal::ZERO),
         )
         .with_avg_px_open_precision(4),
     )
@@ -2414,7 +2414,7 @@ fn unix_secs(timestamp: UnixNanos) -> u64 {
     timestamp.as_u64() / NANOSECONDS_IN_SECOND
 }
 
-pub(super) fn instrument_id_from_market_token(market: &str, token_id: &str) -> InstrumentId {
+pub(crate) fn instrument_id_from_market_token(market: &str, token_id: &str) -> InstrumentId {
     InstrumentId::from(format!("{market}-{token_id}.POLYMARKET").as_str())
 }
 
@@ -2477,16 +2477,24 @@ fn unmapped_in_scope_message(
     }
 }
 
+pub(super) fn instrument_in_report_scope(
+    instrument_id: InstrumentId,
+    instrument_filter: Option<InstrumentId>,
+    load_ids: Option<&[InstrumentId]>,
+) -> bool {
+    let collection_load_ids = instrument_filter.is_none().then_some(load_ids).flatten();
+    instrument_filter
+        .is_none_or(|filter| polymarket_instrument_ids_equivalent(filter, instrument_id))
+        && instrument_in_load_ids_scope(instrument_id, collection_load_ids)
+}
+
 pub(super) fn position_in_report_scope(
     position: &DataApiPosition,
     instrument_filter: Option<InstrumentId>,
     load_ids: Option<&[InstrumentId]>,
 ) -> bool {
     let instrument_id = instrument_id_from_market_token(&position.condition_id, &position.asset);
-    let collection_load_ids = instrument_filter.is_none().then_some(load_ids).flatten();
-    instrument_filter
-        .is_none_or(|filter| polymarket_instrument_ids_equivalent(filter, instrument_id))
-        && instrument_in_load_ids_scope(instrument_id, collection_load_ids)
+    instrument_in_report_scope(instrument_id, instrument_filter, load_ids)
         && !position_is_dust(position)
 }
 

@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use nautilus_core::{env::get_or_env_var, python::to_pyvalue_err, string::secret::SecretString};
+use nautilus_model::identifiers::AccountId;
 use nautilus_network::websocket::proxy::ProxyUrl;
 use pyo3::prelude::*;
 use rust_decimal::Decimal;
@@ -241,6 +242,16 @@ impl PyPolymarketPositionClient {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Binds this client to the matching split-enabled execution account.
+    fn bind_split_reconciliation(&mut self, account_id: AccountId) -> PyResult<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            to_pyvalue_err("cannot bind split reconciliation while the client is in use")
+        })?;
+        inner
+            .bind_split_reconciliation_in_place(account_id)
+            .map_err(to_pyvalue_err)
     }
 
     /// Approves `ExchangeV3` trading from the Deposit Wallet holding the assets.

@@ -52,10 +52,13 @@ use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 
+use crate::mock_venue::RequestGate;
+
 const TEST_PRIVATE_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const TEST_SIGNER: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
-const TEST_DEPOSIT_WALLET: &str = "0x1111111111111111111111111111111111111111";
-const CONDITION_ID: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+pub(super) const TEST_DEPOSIT_WALLET: &str = "0x1111111111111111111111111111111111111111";
+pub(super) const CONDITION_ID: &str =
+    "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const CONDITION_ID_2: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 #[derive(Clone)]
@@ -70,7 +73,10 @@ struct TestServerState {
     submit_body: Arc<tokio::sync::Mutex<Value>>,
     submit_delay: Arc<tokio::sync::Mutex<Duration>>,
     submit_count: Arc<AtomicUsize>,
+    submit_gate: Arc<RequestGate>,
+    poll_gate: Arc<RequestGate>,
     rpc_code: Arc<tokio::sync::Mutex<String>>,
+    rpc_code_gate: Arc<RequestGate>,
     rpc_error: Arc<tokio::sync::Mutex<bool>>,
     rpc_identity: Arc<tokio::sync::Mutex<Option<Value>>>,
     legacy_wallet: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -79,6 +85,7 @@ struct TestServerState {
     last_headers: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
     poll_pages: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
     poll_statuses: Arc<tokio::sync::Mutex<VecDeque<StatusCode>>>,
+    split_poll_observations: Option<SplitPollObservations>,
     market_requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     rpc_reads: Arc<tokio::sync::Mutex<Vec<Value>>>,
     collateral_balance: Arc<tokio::sync::Mutex<u64>>,
@@ -106,7 +113,10 @@ impl Default for TestServerState {
             }))),
             submit_delay: Arc::new(tokio::sync::Mutex::new(Duration::ZERO)),
             submit_count: Arc::new(AtomicUsize::new(0)),
+            submit_gate: Arc::default(),
+            poll_gate: Arc::default(),
             rpc_code: Arc::new(tokio::sync::Mutex::new("0x1234".into())),
+            rpc_code_gate: Arc::default(),
             rpc_error: Arc::new(tokio::sync::Mutex::new(false)),
             rpc_identity: Arc::new(tokio::sync::Mutex::new(None)),
             legacy_wallet: Arc::new(tokio::sync::Mutex::new(None)),
@@ -120,6 +130,7 @@ impl Default for TestServerState {
                 "error_msg": null
             })]))),
             poll_statuses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            split_poll_observations: None,
             market_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             rpc_reads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             collateral_balance: Arc::new(tokio::sync::Mutex::new(4_000_001)),
@@ -184,6 +195,7 @@ async fn handle_submit(
     }
 
     state.submit_count.fetch_add(1, Ordering::SeqCst);
+    state.submit_gate.wait().await;
     let delay = *state.submit_delay.lock().await;
     if delay > Duration::ZERO {
         tokio::time::sleep(delay).await;
@@ -200,8 +212,17 @@ async fn handle_submit(
 
 async fn handle_transaction(
     State(state): State<TestServerState>,
-    Path(_id): Path<String>,
+    Path(id): Path<String>,
 ) -> Response {
+    if let Some(observations) = &state.split_poll_observations {
+        observations
+            .calls
+            .lock()
+            .await
+            .push((observations.position_reads.load(Ordering::Acquire), id));
+    }
+    state.poll_gate.wait().await;
+
     let status = state
         .poll_statuses
         .lock()
@@ -246,6 +267,10 @@ async fn start_mock_server(state: TestServerState) -> SocketAddr {
 }
 
 fn position_client(addr: &SocketAddr) -> PolymarketPositionClient {
+    position_client_with_timeout(addr, 2)
+}
+
+fn position_client_with_timeout(addr: &SocketAddr, timeout_secs: u64) -> PolymarketPositionClient {
     let base_url = Some(format!("http://{addr}"));
     PolymarketPositionClient::new(
         &EvmPrivateKey::new(TEST_PRIVATE_KEY).unwrap(),
@@ -253,7 +278,7 @@ fn position_client(addr: &SocketAddr) -> PolymarketPositionClient {
         RelayerApiKey::new("relayer-key".into(), TEST_SIGNER).unwrap(),
         base_url.clone(),
         base_url,
-        Some(2),
+        Some(timeout_secs),
         None,
     )
     .unwrap()
@@ -261,6 +286,62 @@ fn position_client(addr: &SocketAddr) -> PolymarketPositionClient {
     .with_deadline_secs(60)
     .with_wait_timeout(Duration::from_millis(400))
     .with_poll_interval(Duration::from_millis(10))
+}
+
+#[derive(Clone)]
+pub(super) struct SplitPollObservations {
+    pub position_reads: Arc<AtomicUsize>,
+    pub calls: Arc<tokio::sync::Mutex<Vec<(usize, String)>>>,
+}
+
+pub(super) struct SplitTestClient {
+    pub client: PolymarketPositionClient,
+    pub wallet: String,
+    pub submit_count: Arc<AtomicUsize>,
+    pub submit_gate: Arc<RequestGate>,
+    pub rpc_code_gate: Arc<RequestGate>,
+    #[cfg(feature = "test-cache-persistence")]
+    pub poll_gate: Arc<RequestGate>,
+    pub nonce: Arc<tokio::sync::Mutex<Value>>,
+    pub poll_pages: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
+    pub poll_statuses: Arc<tokio::sync::Mutex<VecDeque<StatusCode>>>,
+    pub rpc_reads: Arc<tokio::sync::Mutex<Vec<Value>>>,
+}
+
+pub(super) async fn split_test_client(
+    condition_id: &str,
+    tokens: [&str; 2],
+    version: &str,
+    submit: Value,
+    observations: Option<SplitPollObservations>,
+) -> SplitTestClient {
+    let state = TestServerState {
+        split_poll_observations: observations,
+        ..Default::default()
+    };
+    let mut market = market_json(false);
+    market["condition_id"] = json!(condition_id);
+    market["version"] = json!(version);
+    market["tokens"] = json!([
+        {"token_id": tokens[0], "outcome": "Yes", "winner": false},
+        {"token_id": tokens[1], "outcome": "No", "winner": false},
+    ]);
+    *state.market.lock().await = market;
+    *state.submit_body.lock().await = submit;
+    let address = start_mock_server(state.clone()).await;
+    SplitTestClient {
+        client: position_client_with_timeout(&address, 8),
+        wallet: wallet_address(&address),
+        submit_count: state.submit_count,
+        submit_gate: state.submit_gate,
+        rpc_code_gate: state.rpc_code_gate,
+        #[cfg(feature = "test-cache-persistence")]
+        poll_gate: state.poll_gate,
+        nonce: state.nonce,
+        poll_pages: state.poll_pages,
+        poll_statuses: state.poll_statuses,
+        rpc_reads: state.rpc_reads,
+    }
 }
 
 #[rstest]
@@ -1013,7 +1094,12 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
     }
 
     let result = if body["method"] == "eth_getCode" {
+        state.rpc_code_gate.wait().await;
         state.rpc_code.lock().await.clone()
+    } else if body["method"] != "eth_call" || body["params"][1] != "latest" {
+        return Json(
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "unsupported method or block"}}),
+        );
     } else {
         let data = body["params"][0]["data"].as_str().unwrap();
         if let Some(response) = position_rpc_response(&state, data).await {

@@ -71,7 +71,8 @@ use nautilus_model::{
     accounts::Account,
     data::InstrumentClose,
     enums::{
-        AccountType, ContingencyType, OmsType, OrderStatus, OrderType, PositionSide, TimeInForce,
+        AccountType, ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
     },
     events::{
         OrderAccepted, OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent,
@@ -1420,10 +1421,10 @@ impl ExecutionEngine {
             OrderType::Market,
             report.last_qty,
             TimeInForce::Ioc,
-            false, // post_only
-            true,  // reduce_only: venue-initiated closes always reduce
-            false, // quote_quantity
-            true,  // reconciliation
+            false,                                         // post_only
+            !self.external_fill_may_open_position(report), // reduce_only: preserve legacy closes
+            false,                                         // quote_quantity
+            true,                                          // reconciliation
             UUID4::new(),
             ts_now,
             ts_now,
@@ -1523,6 +1524,15 @@ impl ExecutionEngine {
         );
 
         Some(order)
+    }
+
+    fn external_fill_may_open_position(&self, report: &FillReport) -> bool {
+        report.order_side == OrderSide::Buy
+            && self.clients.values().any(|client| {
+                client.account_id == report.account_id
+                    && client.handles_order_venue(report.instrument_id.venue)
+                    && client.external_fills_may_open_positions()
+            })
     }
 
     /// Resolves the execution client origin for a live-stream report by matching

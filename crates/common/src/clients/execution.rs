@@ -20,7 +20,7 @@ use std::{fmt::Debug, future::Future, pin::Pin};
 use anyhow::Context;
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
@@ -162,6 +162,22 @@ pub trait ExecutionClient {
         false
     }
 
+    /// Returns whether an unclaimed external venue fill may open a new position.
+    ///
+    /// Legacy external closures remain reduce-only. Adapters that reconcile wallet-level
+    /// balances, such as split positions, can opt in to opening-capable external fills.
+    fn external_fills_may_open_positions(&self) -> bool {
+        false
+    }
+
+    /// Returns whether a temporarily missing opening price should defer without retries.
+    ///
+    /// Only wallet-level adapters that can later supply the missing average, such as split
+    /// reconciliation, should opt in. Other price failures retain normal retry accounting.
+    fn defers_missing_opening_price(&self) -> bool {
+        false
+    }
+
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
     /// Single-venue clients should use the default behavior. Routing execution providers can
@@ -174,6 +190,15 @@ pub trait ExecutionClient {
     /// Returns whether a bulk position status report request provides complete coverage for the
     /// given instrument, so that an absent report is evidence the position is flat.
     fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {
+        true
+    }
+
+    /// Returns whether a collected position snapshot is still valid for fallback reconciliation.
+    fn position_reconciliation_is_current(
+        &self,
+        _command_id: UUID4,
+        _key: (InstrumentId, AccountId),
+    ) -> bool {
         true
     }
 

@@ -7683,6 +7683,129 @@ async fn test_generate_position_status_reports_explicit_target_ignores_load_ids_
 }
 
 #[rstest]
+#[case::explicit_target(true)]
+#[case::configured_load_ids(false)]
+#[tokio::test]
+async fn test_split_position_reports_filter_fallback_legs_by_report_scope(
+    #[values(ReportMode::Inline, ReportMode::Worker)] mode: ReportMode,
+    #[case] explicit_target: bool,
+) {
+    let state = TestServerState::default();
+    *state.positions_response_override.lock().await = Some(json!([{
+        "token_id": TEST_TOKEN_ID,
+        "condition_id": TEST_CONDITION_ID,
+        "current_size": "25.0000",
+        "avg_price": "0.5000",
+    }]));
+    let other_condition = format!("0x{}", "a".repeat(64));
+    let other_token = "2";
+    state
+        .conditional_balances
+        .lock()
+        .await
+        .insert(other_token.to_string(), json!({"balance": "1000000"}));
+    let addr = start_mock_server(state.clone()).await;
+    let instrument_id =
+        InstrumentId::from(format!("{TEST_CONDITION_ID}-{TEST_TOKEN_ID}.POLYMARKET").as_str());
+    let other_instrument_id =
+        InstrumentId::from(format!("{other_condition}-{other_token}.POLYMARKET").as_str());
+    let mut config = create_test_exec_config(addr);
+    config.signature_type = PolymarketSignatureType::Poly1271;
+    config.funder = Some(
+        match (mode, explicit_target) {
+            (ReportMode::Inline, true) => "0x3333333333333333333333333333333333333333",
+            (ReportMode::Inline, false) => "0x4444444444444444444444444444444444444444",
+            (ReportMode::Worker, true) => "0x5555555555555555555555555555555555555555",
+            (ReportMode::Worker, false) => "0x6666666666666666666666666666666666666666",
+        }
+        .to_string(),
+    );
+    config.split_reconciliation_enabled = true;
+    config.instrument_config = Some(PolymarketInstrumentProviderConfig {
+        load_ids: Some(vec![if explicit_target {
+            InstrumentId::from(OTHER_INSTRUMENT_ID)
+        } else {
+            instrument_id
+        }]),
+        ..Default::default()
+    });
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_instrument_to_cache_with_size_precision(&cache, instrument_id, 4);
+    add_instrument_to_cache_with_binding(
+        &cache,
+        other_instrument_id,
+        (other_token, &other_condition, "No"),
+        "0.0001",
+        4,
+    );
+    let target_instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    client.on_instrument(target_instrument);
+    let other_instrument = cache
+        .borrow()
+        .instrument(&other_instrument_id)
+        .unwrap()
+        .clone();
+    client.on_instrument(other_instrument.clone());
+
+    let order = make_limit_order(
+        "O-CACHED-SPLIT-LEG",
+        other_instrument_id,
+        OrderSide::Buy,
+        false,
+        false,
+        false,
+        TimeInForce::Gtc,
+    );
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        &other_instrument,
+        Some(TradeId::from("CACHED-SPLIT-LEG")),
+        None,
+        Some(Price::from("0.5000")),
+        Some(Quantity::from("1.0000")),
+        Some(LiquiditySide::Taker),
+        Some(Money::zero(Currency::pUSD())),
+        None,
+        Some(client.account_id()),
+    );
+    let OrderEventAny::Filled(fill) = fill else {
+        panic!("expected fill");
+    };
+    let position = Position::new(&other_instrument, fill);
+    cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+
+    let command = GeneratePositionStatusReports {
+        command_id: UUID4::new(),
+        ts_init: UnixNanos::default(),
+        instrument_id: explicit_target.then_some(instrument_id),
+        start: None,
+        end: None,
+        params: None,
+        log_receipt_level: LogLevel::Info,
+        correlation_id: None,
+        causation_id: None,
+    };
+    let reports = mode
+        .position_status_reports(&client, &command)
+        .await
+        .expect("split position reports respect the report scope");
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].instrument_id, instrument_id);
+    assert!(
+        state
+            .balance_queries
+            .lock()
+            .await
+            .iter()
+            .all(|query| query.get("token_id").map(String::as_str) != Some(other_token))
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_generate_order_status_report_single_requires_venue_order_id(
     #[values(ReportMode::Inline, ReportMode::Worker)] mode: ReportMode,
@@ -24741,6 +24864,10 @@ async fn test_position_balance_allowance_routes_validated_protocol_and_wallet(
     #[case] asset_type: &str,
 ) {
     let state = TestServerState::default();
+    state.conditional_balances.lock().await.insert(
+        "123456789".to_string(),
+        load_json("http_balance_allowance_collateral.json"),
+    );
     let addr = start_mock_server(state.clone()).await;
     let credential = Credential::new(
         "test_api_key".into(),

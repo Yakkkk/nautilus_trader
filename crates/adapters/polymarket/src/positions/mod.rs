@@ -22,12 +22,13 @@ mod wallet;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, U256};
 use nautilus_core::time::{AtomicTime, get_atomic_clock_realtime};
+use nautilus_model::identifiers::AccountId;
 use nautilus_network::websocket::proxy::ProxyUrl;
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -46,9 +47,14 @@ use crate::{
         credential::{EvmPrivateKey, RelayerApiKey},
         parse::{validate_data_market_version, validate_outcome_ids, validate_outcomes},
     },
+    execution::{
+        reconciliation::instrument_id_from_market_token,
+        split_reconciliation::{SplitLeg, SplitOperationGuard, SplitReconciliation, SplitRequest},
+    },
     http::{
         clob::PolymarketClobPublicClient,
         error::{Error, Result},
+        query::AssetType,
         relayer::{
             PolymarketRelayerHttpClient, RelayerTransaction, RelayerTransactionState,
             RelayerWalletSubmit,
@@ -100,6 +106,7 @@ pub enum PolymarketPositionOutcome {
 pub struct PolymarketPositionTransaction {
     relayer: PolymarketRelayerHttpClient,
     transaction_id: String,
+    state: RelayerTransactionState,
     wait_timeout: Duration,
     poll_interval: Duration,
 }
@@ -162,6 +169,7 @@ pub struct PolymarketPositionClient {
     poll_interval: Duration,
     wallet: wallet::WalletVerifier,
     submission: Arc<WalletSubmissionState>,
+    split_reconciliation: Option<Weak<SplitReconciliation>>,
 }
 
 impl PolymarketPositionClient {
@@ -212,6 +220,7 @@ impl PolymarketPositionClient {
             poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
             wallet,
             submission: wallet_submission(deposit_wallet),
+            split_reconciliation: None,
         })
     }
 
@@ -248,6 +257,28 @@ impl PolymarketPositionClient {
         self
     }
 
+    /// Binds this client to the matching split-enabled execution account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no split-enabled client is registered for this Deposit Wallet or the
+    /// configured account does not match.
+    pub fn bind_split_reconciliation(mut self, account_id: AccountId) -> Result<Self> {
+        self.bind_split_reconciliation_in_place(account_id)?;
+        Ok(self)
+    }
+
+    pub(crate) fn bind_split_reconciliation_in_place(
+        &mut self,
+        account_id: AccountId,
+    ) -> Result<()> {
+        let state = crate::execution::split_reconciliation::bind(self.deposit_wallet, account_id)
+            .map_err(|e| Error::bad_request(e.to_string()))?;
+        state.set_relayer(self.relayer.clone());
+        self.split_reconciliation = Some(Arc::downgrade(&state));
+        Ok(())
+    }
+
     /// Splits `amount` pUSD into a complete set of outcome tokens.
     ///
     /// # Errors
@@ -260,9 +291,30 @@ impl PolymarketPositionClient {
         amount: Decimal,
     ) -> Result<PolymarketPositionTransaction> {
         let base_amount = pusd_to_base_units(amount)?;
-
-        let call = match self.market(condition_id).await? {
-            PositionMarket::Ctf { neg_risk } => {
+        let market = self.market(condition_id).await?;
+        let split = self
+            .split_reconciliation
+            .as_ref()
+            .map(|weak| {
+                weak.upgrade().ok_or_else(|| {
+                    Error::exchange("split reconciliation binding is no longer active")
+                })
+            })
+            .transpose()?;
+        let split_operation = if split.is_some() {
+            let legs = market
+                .split_legs()
+                .map_err(|e| Error::bad_request(e.to_string()))?;
+            Some(SplitRequest {
+                condition_id: market.condition_id().to_string(),
+                legs,
+                amount,
+            })
+        } else {
+            None
+        };
+        let call = match market {
+            PositionMarket::Ctf { neg_risk, .. } => {
                 encode_split_position(condition_id, amount, neg_risk)?
             }
             PositionMarket::V2 { .. } => {
@@ -274,7 +326,19 @@ impl PolymarketPositionClient {
             }
         };
 
-        self.submit_call(call, "Split position").await
+        let (result, mut operation) = self
+            .submit_calls_inner(
+                std::slice::from_ref(&call),
+                "Split position",
+                split.as_ref().zip(split_operation),
+            )
+            .await?;
+
+        if let Some(operation) = operation.as_mut() {
+            operation.finish(result.transaction_id(), &result.state);
+        }
+
+        Ok(result)
     }
 
     /// Merges `amount` complete sets of outcome tokens back into pUSD.
@@ -291,10 +355,10 @@ impl PolymarketPositionClient {
         let base_amount = pusd_to_base_units(amount)?;
 
         let call = match self.market(condition_id).await? {
-            PositionMarket::Ctf { neg_risk } => {
+            PositionMarket::Ctf { neg_risk, .. } => {
                 encode_merge_positions(condition_id, amount, neg_risk)?
             }
-            PositionMarket::V2 { position_ids } => {
+            PositionMarket::V2 { position_ids, .. } => {
                 let call = encode_merge_positions_v2(condition_id, amount)?;
                 self.wallet
                     .verify_v2_positions(self.deposit_wallet, &position_ids, base_amount)
@@ -410,7 +474,7 @@ impl PolymarketPositionClient {
     }
 
     async fn prepare_ctf_redemption(&self, condition_id: &str) -> Result<PositionCall> {
-        let PositionMarket::Ctf { neg_risk } = self.market(condition_id).await? else {
+        let PositionMarket::Ctf { neg_risk, .. } = self.market(condition_id).await? else {
             return Err(Error::bad_request(
                 "redeem_positions supports only v1 CTF markets; use redeem_position for V2",
             ));
@@ -446,7 +510,15 @@ impl PolymarketPositionClient {
                 ));
             }
 
-            return Ok(PositionMarket::Ctf { neg_risk });
+            return Ok(PositionMarket::Ctf {
+                neg_risk,
+                tokens: market
+                    .tokens
+                    .iter()
+                    .map(|token| token.token_id.clone())
+                    .collect(),
+                condition_id: market.condition_id.clone(),
+            });
         }
 
         let requested = parse_condition_id_v2(condition_id)?;
@@ -477,10 +549,8 @@ impl PolymarketPositionClient {
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let yes_id = U256::from_be_slice(requested.as_slice()) << 8;
         let position_ids = [yes_id, yes_id + U256::from(1_u8)];
-
-        for id in ids {
-            let id =
-                U256::from_str_radix(&id, 10).map_err(|e| Error::bad_request(e.to_string()))?;
+        for id in &ids {
+            let id = U256::from_str_radix(id, 10).map_err(|e| Error::bad_request(e.to_string()))?;
             if !position_ids.contains(&id) {
                 return Err(Error::bad_request(
                     "V2 position IDs do not match the requested condition and outcomes",
@@ -488,7 +558,11 @@ impl PolymarketPositionClient {
             }
         }
 
-        Ok(PositionMarket::V2 { position_ids })
+        Ok(PositionMarket::V2 {
+            position_ids,
+            tokens: ids,
+            condition_id: market.condition_id.clone(),
+        })
     }
 
     async fn submit_call(
@@ -505,6 +579,15 @@ impl PolymarketPositionClient {
         calls: &[PositionCall],
         metadata: &str,
     ) -> Result<PolymarketPositionTransaction> {
+        Ok(self.submit_calls_inner(calls, metadata, None).await?.0)
+    }
+
+    async fn submit_calls_inner(
+        &self,
+        calls: &[PositionCall],
+        metadata: &str,
+        operation: Option<(&Arc<SplitReconciliation>, SplitRequest)>,
+    ) -> Result<(PolymarketPositionTransaction, Option<SplitOperationGuard>)> {
         let mut submission = self.submission.lock().await;
         if let Some(previous) = submission.as_ref() {
             let Some(transaction_id) = previous.transaction_id.as_deref() else {
@@ -552,6 +635,13 @@ impl PolymarketPositionClient {
             deadline,
             &wallet_calls,
         )?;
+        let operation = operation
+            .map(|(split, request)| {
+                split
+                    .begin_operation(request)
+                    .map_err(|e| Error::exchange(e.to_string()))
+            })
+            .transpose()?;
         *submission = Some(WalletSubmission {
             nonce,
             transaction_id: None,
@@ -591,18 +681,70 @@ impl PolymarketPositionClient {
             transaction_id: Some(transaction_id.clone()),
         });
 
-        Ok(PolymarketPositionTransaction {
-            relayer: self.relayer.clone(),
-            transaction_id,
-            wait_timeout: self.wait_timeout,
-            poll_interval: self.poll_interval,
-        })
+        Ok((
+            PolymarketPositionTransaction {
+                relayer: self.relayer.clone(),
+                transaction_id,
+                state: submitted.state,
+                wait_timeout: self.wait_timeout,
+                poll_interval: self.poll_interval,
+            },
+            operation,
+        ))
     }
 }
 
 enum PositionMarket {
-    Ctf { neg_risk: bool },
-    V2 { position_ids: [U256; 2] },
+    Ctf {
+        neg_risk: bool,
+        tokens: Vec<String>,
+        condition_id: String,
+    },
+    V2 {
+        position_ids: [U256; 2],
+        tokens: Vec<String>,
+        condition_id: String,
+    },
+}
+
+impl PositionMarket {
+    fn condition_id(&self) -> &str {
+        match self {
+            Self::Ctf { condition_id, .. } | Self::V2 { condition_id, .. } => condition_id,
+        }
+    }
+
+    fn split_legs(&self) -> anyhow::Result<Vec<SplitLeg>> {
+        let (tokens, asset_type, condition_id) = match self {
+            Self::Ctf {
+                tokens,
+                condition_id,
+                ..
+            } => (tokens, AssetType::Conditional, condition_id),
+            Self::V2 {
+                tokens,
+                condition_id,
+                ..
+            } => (tokens, AssetType::ConditionalV2, condition_id),
+        };
+        anyhow::ensure!(
+            tokens.len() == 2,
+            "split reconciliation requires exactly two outcome tokens"
+        );
+        anyhow::ensure!(
+            tokens[0] != tokens[1],
+            "split reconciliation requires distinct outcome tokens"
+        );
+
+        Ok(tokens
+            .iter()
+            .map(|token| SplitLeg {
+                instrument_id: instrument_id_from_market_token(condition_id, token),
+                token_id: token.clone(),
+                asset_type,
+            })
+            .collect())
+    }
 }
 
 #[derive(Debug)]
@@ -697,7 +839,7 @@ mod tests {
 
             if protocol == "v1" {
                 assert!(
-                    matches!(result, PositionMarket::Ctf { neg_risk } if neg_risk == market.neg_risk.unwrap())
+                    matches!(result, PositionMarket::Ctf { neg_risk, .. } if neg_risk == market.neg_risk.unwrap())
                 );
             } else {
                 assert!(matches!(result, PositionMarket::V2 { .. }));

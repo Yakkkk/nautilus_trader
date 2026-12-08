@@ -610,9 +610,18 @@ impl ExecutionEventEmitter {
 
     /// Emits custom data for publication on the message bus.
     pub fn send_custom_data(&self, data: CustomData) {
-        if let Err(e) = self.try_send(ExecutionEvent::Data(data), "custom data") {
+        if let Err(e) = self.try_send_custom_data(data) {
             log::warn!("{e}");
         }
+    }
+
+    /// Emits custom data and returns any channel error to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sender is uninitialized or its receiver is closed.
+    pub fn try_send_custom_data(&self, data: CustomData) -> anyhow::Result<()> {
+        self.try_send(ExecutionEvent::Data(data), "custom data")
     }
 
     /// Emits an account state event and returns any channel error to the caller.

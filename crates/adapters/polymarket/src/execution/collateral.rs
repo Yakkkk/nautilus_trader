@@ -33,7 +33,10 @@ const RECONCILE_HORIZON_NS: u64 = 15_000_000_000;
 #[derive(Debug, Default)]
 pub(super) struct CollateralLocks {
     pub reservations: AHashMap<ClientOrderId, Money>,
+    require_buy_confirmation: bool,
     unsettled: UnsettledBuySpend,
+    last_effective_total: Option<Money>,
+    local_split_overlay: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,13 @@ struct UnsettledBuySpend {
 }
 
 impl CollateralLocks {
+    pub(super) fn new(require_buy_confirmation: bool) -> Self {
+        Self {
+            require_buy_confirmation,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn begin_refresh(&mut self, settlement: &SettlementRegistry) -> RefreshTicket {
         self.unsettled.next_epoch = self.unsettled.next_epoch.saturating_add(1);
 
@@ -77,6 +87,8 @@ impl CollateralLocks {
     pub(super) fn clear_session(&mut self) {
         let session = self.unsettled.session.saturating_add(1);
         self.reservations.clear();
+        self.last_effective_total = None;
+        self.local_split_overlay = false;
 
         self.unsettled = UnsettledBuySpend {
             session,
@@ -179,6 +191,9 @@ impl CollateralLocks {
             locked.as_decimal(),
             total.currency,
         )?;
+
+        self.local_split_overlay = false;
+        self.last_effective_total = Some(balance.total);
 
         let confirmed_release = !confirmed_spend.as_decimal().is_zero();
 
@@ -298,8 +313,62 @@ impl CollateralLocks {
         total: Money,
         confirmed: &AHashSet<TradeId>,
     ) -> anyhow::Result<Decimal> {
-        let locked = self.project_lock(total, confirmed)?.locked;
-        Ok((total.as_decimal() - locked.as_decimal()).max(Decimal::ZERO))
+        let remote_locked = self.project_lock(total, confirmed)?.locked;
+        let remote_available = (total.as_decimal() - remote_locked.as_decimal()).max(Decimal::ZERO);
+
+        if self.local_split_overlay
+            && let Some(local_total) = self.last_effective_total
+        {
+            let local_locked = self.project_lock(local_total, &AHashSet::new())?.locked;
+            let local_available =
+                (local_total.as_decimal() - local_locked.as_decimal()).max(Decimal::ZERO);
+            return Ok(remote_available.min(local_available));
+        }
+
+        Ok(remote_available)
+    }
+
+    pub(super) fn has_local_split_overlay(&self) -> bool {
+        self.local_split_overlay
+    }
+
+    pub(super) fn needs_forced_refresh(&self, confirmed: bool) -> bool {
+        confirmed || self.local_split_overlay || self.last_effective_total.is_none()
+    }
+
+    /// Applies a confirmed split debit to the current local collateral projection.
+    pub(super) fn apply_split_debit(
+        &mut self,
+        amount: Money,
+        before_commit: impl FnOnce(&AccountBalance) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<AccountBalance>> {
+        let Some(current_total) = self.last_effective_total else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            amount.currency == current_total.currency,
+            "split debit currency does not match collateral total"
+        );
+
+        let effective_total = (current_total.as_decimal() - amount.as_decimal()).max(Decimal::ZERO);
+        let effective_total = Money::from_decimal(effective_total, current_total.currency)?;
+
+        // Do not release confirmed BUY locks against a local total that precedes their refresh.
+        let locked = self.project_lock(effective_total, &AHashSet::new())?.locked;
+        let balance = AccountBalance::from_total_and_locked(
+            effective_total.as_decimal(),
+            locked.as_decimal(),
+            effective_total.currency,
+        )?;
+        before_commit(&balance)?;
+
+        self.last_effective_total = Some(effective_total);
+        self.local_split_overlay = true;
+
+        // Any refresh ticket issued before this local debit must not overwrite it.
+        self.discard_inflight_refreshes();
+
+        Ok(Some(balance))
     }
 
     fn project_lock(
@@ -323,10 +392,15 @@ impl CollateralLocks {
         let open_spend = self.open_spend(total, confirmed)?;
         let reserved = self.reservation_sum(total)?;
 
-        let decrease = self.unsettled.anchor.map_or(Decimal::ZERO, |anchor| {
-            (anchor.as_decimal() - confirmed_spend.as_decimal() - total.as_decimal())
-                .max(Decimal::ZERO)
-        });
+        // A split debit is indistinguishable from a BUY debit in the aggregate total
+        let decrease = if self.require_buy_confirmation {
+            Decimal::ZERO
+        } else {
+            self.unsettled.anchor.map_or(Decimal::ZERO, |anchor| {
+                (anchor.as_decimal() - confirmed_spend.as_decimal() - total.as_decimal())
+                    .max(Decimal::ZERO)
+            })
+        };
 
         let covered = self.unsettled.anchor.is_some()
             && !pending.as_decimal().is_zero()
@@ -471,6 +545,187 @@ mod tests {
                 ts_event: UnixNanos::from(2),
             }],
         });
+    }
+
+    #[rstest]
+    #[case::split_first("90", "79.75")]
+    #[case::buy_first("92", "81.75")]
+    fn split_and_buy_debits_preserve_unconfirmed_spend(
+        #[case] first_total: &str,
+        #[case] first_available: &str,
+    ) {
+        let mut locks = CollateralLocks::new(true);
+        let registry = SettlementRegistry::new(AccountId::from("POLYMARKET-001"));
+        apply(&mut locks, "100", 1);
+        locks
+            .reservations
+            .insert(ClientOrderId::from("OPEN"), pusd("2.25"));
+        locks.note_buy_spend(TradeId::from("BUY-1"), pusd("8"), UnixNanos::from(2), false);
+
+        for (total, free, now) in [(first_total, first_available, 3), ("82", "71.75", 4)] {
+            let available = locks
+                .available_for_market_buy(pusd(total), &locks.confirmed_spend(&registry))
+                .unwrap();
+            let balance = apply(&mut locks, total, now);
+
+            assert_eq!(available, pusd(free).as_decimal());
+            assert_eq!(
+                balance,
+                AccountBalance::new(pusd(total), pusd("10.25"), pusd(free))
+            );
+        }
+
+        let stale = locks.begin_refresh(&registry);
+        confirm(&registry, "BUY-1", "8");
+        let ticket = locks.begin_refresh(&registry);
+        let available = locks
+            .available_for_market_buy(pusd("82"), &locks.confirmed_spend(&registry))
+            .unwrap();
+        let result = locks
+            .apply_refresh(ticket, pusd("82"), UnixNanos::from(5))
+            .unwrap();
+        let discarded = locks
+            .apply_refresh(stale, pusd(first_total), UnixNanos::from(6))
+            .unwrap();
+
+        let AppliedBalance::Fresh(balance) = result else {
+            panic!("refresh was stale");
+        };
+        assert_eq!(available, pusd("79.75").as_decimal());
+        assert_eq!(
+            balance,
+            AccountBalance::new(pusd("82"), pusd("2.25"), pusd("79.75"))
+        );
+        assert!(matches!(discarded, AppliedBalance::Stale));
+        assert_eq!(apply(&mut locks, "82", 7), balance);
+    }
+
+    #[rstest]
+    #[case::split_first(false)]
+    #[case::buy_first(true)]
+    fn confirmed_split_and_buy_share_the_effective_balance(#[case] buy_first: bool) {
+        let mut locks = CollateralLocks::new(true);
+        let settlement = SettlementRegistry::new(AccountId::from("POLYMARKET-001"));
+        apply(&mut locks, "100", 1);
+        locks.note_buy_spend(TradeId::from("BUY-1"), pusd("8"), UnixNanos::from(2), false);
+
+        let raw_at_confirmation = if buy_first {
+            confirm(&settlement, "BUY-1", "8");
+            let ticket = locks.begin_refresh(&settlement);
+            let AppliedBalance::Fresh(balance) = locks
+                .apply_refresh(ticket, pusd("92"), UnixNanos::from(3))
+                .unwrap()
+            else {
+                panic!("expected the settled BUY balance");
+            };
+            assert_eq!(balance.free, pusd("92"));
+            "92"
+        } else {
+            "100"
+        };
+
+        let stale = locks.begin_refresh(&settlement);
+        let balance = locks
+            .apply_split_debit(pusd("10"), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(balance.free, pusd("82"));
+        assert!(matches!(
+            locks
+                .apply_refresh(stale, pusd(raw_at_confirmation), UnixNanos::from(4))
+                .unwrap(),
+            AppliedBalance::Stale,
+        ));
+        assert_eq!(
+            locks
+                .available_for_market_buy(
+                    pusd(raw_at_confirmation),
+                    &locks.confirmed_spend(&settlement),
+                )
+                .unwrap(),
+            pusd("82").as_decimal(),
+        );
+        assert_eq!(apply(&mut locks, raw_at_confirmation, 4).free, pusd("92"));
+        assert_eq!(
+            locks
+                .available_for_market_buy(
+                    pusd(raw_at_confirmation),
+                    &locks.confirmed_spend(&settlement),
+                )
+                .unwrap(),
+            pusd("92").as_decimal(),
+        );
+
+        confirm(&settlement, "BUY-1", "8");
+        let ticket = locks.begin_refresh(&settlement);
+        let AppliedBalance::Fresh(balance) = locks
+            .apply_refresh(ticket, pusd("82"), UnixNanos::from(5))
+            .unwrap()
+        else {
+            panic!("expected the settled wallet balance");
+        };
+        assert_eq!(
+            balance,
+            AccountBalance::new(pusd("82"), pusd("0"), pusd("82"))
+        );
+    }
+
+    #[rstest]
+    fn split_overlay_preserves_confirmed_buy_lock_until_refresh() {
+        let mut locks = CollateralLocks::new(true);
+        let settlement = SettlementRegistry::new(AccountId::from("POLYMARKET-001"));
+        apply(&mut locks, "100", 1);
+        locks.note_buy_spend(
+            TradeId::from("BUY-1"),
+            pusd("30"),
+            UnixNanos::from(2),
+            false,
+        );
+        confirm(&settlement, "BUY-1", "30");
+
+        let balance = locks
+            .apply_split_debit(pusd("10"), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(balance.total, pusd("90"));
+        assert_eq!(balance.locked, pusd("30"));
+        assert_eq!(balance.free, pusd("60"));
+
+        let confirmed = locks.confirmed_spend(&settlement);
+        assert_eq!(
+            locks
+                .available_for_market_buy(pusd("100"), &confirmed)
+                .unwrap(),
+            pusd("60").as_decimal(),
+        );
+        assert_eq!(
+            locks
+                .available_for_market_buy(pusd("55"), &confirmed)
+                .unwrap(),
+            pusd("55").as_decimal(),
+        );
+    }
+
+    #[rstest]
+    fn split_balance_does_not_consume_a_partially_voided_buy_lock() {
+        let mut locks = CollateralLocks::new(true);
+        apply(&mut locks, "100", 1);
+        let trade_id = TradeId::from("BUY-1");
+        locks.note_buy_spend(trade_id, pusd("8"), UnixNanos::from(2), false);
+        locks.note_voided_spend(trade_id, pusd("3"));
+
+        let after_partial_void = apply(&mut locks, "90", 3);
+        locks.note_voided_spend(trade_id, pusd("8"));
+        let after_full_void = apply(&mut locks, "90", 4);
+
+        assert_eq!(
+            after_partial_void,
+            AccountBalance::new(pusd("90"), pusd("5"), pusd("85"))
+        );
+        assert_eq!(
+            after_full_void,
+            AccountBalance::new(pusd("90"), pusd("0"), pusd("90"))
+        );
     }
 
     #[rstest]

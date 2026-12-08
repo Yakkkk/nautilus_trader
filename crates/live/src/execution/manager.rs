@@ -141,6 +141,12 @@ struct SubmissionRecoveryState {
     venue_confirmed: bool,
 }
 
+enum PositionDiscrepancyOutcome {
+    Events(Vec<OrderEventAny>),
+    Skipped,
+    DeferredPrice,
+}
+
 /// Manager for execution state.
 ///
 /// The `ExecutionManager` handles:
@@ -757,6 +763,22 @@ impl ExecutionManager {
         mass_status: &ExecutionMassStatus,
         exec_engine: &RefCell<ExecutionEngine>,
     ) -> ReconciliationResult {
+        self.reconcile_execution_mass_status_with_price_deferral(mass_status, exec_engine, false)
+    }
+
+    /// Reconciles a mass snapshot, allowing missing opening prices to defer.
+    ///
+    /// When `defer_missing_opening_price` is set, an in-scope positive venue position without a
+    /// reported average entry price is not treated as unresolved when it opens or increases a
+    /// net position whose cached quantity is zero or positive. The client is expected to obtain
+    /// a valid price on a later periodic position report. All other unresolved position
+    /// diagnostics remain unchanged.
+    pub(crate) fn reconcile_execution_mass_status_with_price_deferral(
+        &mut self,
+        mass_status: &ExecutionMassStatus,
+        exec_engine: &RefCell<ExecutionEngine>,
+        defer_missing_opening_price: bool,
+    ) -> ReconciliationResult {
         if exec_engine
             .borrow()
             .get_client(&mass_status.client_id)
@@ -1295,6 +1317,7 @@ impl ExecutionManager {
             exec_engine,
             &unapplied_fill_position_ids,
             &mut events,
+            defer_missing_opening_price,
         );
 
         if orders_skipped_no_instrument > 0 {
@@ -1350,7 +1373,8 @@ impl ExecutionManager {
         ReconciliationResult {
             events,
             external_orders,
-            unresolved_positions: self.unresolved_mass_status_positions(mass_status),
+            unresolved_positions: self
+                .unresolved_mass_status_positions(mass_status, defer_missing_opening_price),
         }
     }
 
@@ -1390,6 +1414,7 @@ impl ExecutionManager {
         exec_engine: &RefCell<ExecutionEngine>,
         unapplied_fill_position_ids: &IndexSet<PositionId>,
         events: &mut Vec<OrderEventAny>,
+        defer_missing_opening_price: bool,
     ) -> usize {
         if self.config.filter_position_reports {
             return 0;
@@ -1433,6 +1458,7 @@ impl ExecutionManager {
                     &report,
                     mass_status.account_id,
                     &instruments_with_unattributed_fills,
+                    defer_missing_opening_price,
                 ) else {
                     continue;
                 };
@@ -1641,7 +1667,11 @@ impl ExecutionManager {
         events.splice(..1, lifecycle);
     }
 
-    fn unresolved_mass_status_positions(&self, mass_status: &ExecutionMassStatus) -> Vec<String> {
+    fn unresolved_mass_status_positions(
+        &self,
+        mass_status: &ExecutionMassStatus,
+        defer_missing_opening_price: bool,
+    ) -> Vec<String> {
         if self.config.filter_position_reports {
             return Vec::new();
         }
@@ -1662,9 +1692,12 @@ impl ExecutionManager {
             }
 
             for report in &reports {
-                if let Some(reason) =
-                    self.unresolved_position_report(report, mass_status.account_id, &reports)
-                {
+                if let Some(reason) = self.unresolved_position_report(
+                    report,
+                    mass_status.account_id,
+                    &reports,
+                    defer_missing_opening_price,
+                ) {
                     unresolved.push(reason);
                 }
             }
@@ -1694,6 +1727,7 @@ impl ExecutionManager {
         report: &PositionStatusReport,
         account_id: AccountId,
         reports: &[PositionStatusReport],
+        defer_missing_opening_price: bool,
     ) -> Option<String> {
         let cache = self.cache.borrow();
         let instrument_id = report.instrument_id;
@@ -1750,6 +1784,14 @@ impl ExecutionManager {
             "account missing from cache"
         } else if !self.config.generate_missing_orders {
             "generate_missing_orders is disabled"
+        } else if defer_missing_opening_price
+            && report.venue_position_id.is_none()
+            && missing_positive_opening_price(cached_qty, venue_qty, report.avg_px_open)
+        {
+            log::debug!(
+                "Deferring startup position recovery for {instrument_id}/{account_id}: missing average entry price"
+            );
+            return None;
         } else if report.avg_px_open.is_none() && cached_qty == Decimal::ZERO {
             "missing avg_px_open for position recovery"
         } else if quantities_match {
@@ -3266,6 +3308,25 @@ impl ExecutionManager {
         queried_clients: &IndexSet<ClientId>,
         failed_clients: &IndexSet<ClientId>,
     ) -> Vec<OrderEventAny> {
+        self.reconcile_position_reports_with_price_deferral(
+            check,
+            reports,
+            queried_clients,
+            failed_clients,
+            &IndexSet::new(),
+        )
+    }
+
+    /// Reconciles position reports with per-key permission to defer missing opening prices.
+    #[must_use]
+    pub(crate) fn reconcile_position_reports_with_price_deferral(
+        &mut self,
+        check: &PositionReportCheck,
+        reports: Vec<PositionStatusReport>,
+        queried_clients: &IndexSet<ClientId>,
+        failed_clients: &IndexSet<ClientId>,
+        missing_opening_price_deferrals: &IndexSet<InstrumentAccountKey>,
+    ) -> Vec<OrderEventAny> {
         log::debug!("Checking position consistency between cached-state and venues");
 
         let venue_positions = self.group_position_reports(reports);
@@ -3344,7 +3405,11 @@ impl ExecutionManager {
                 }
             }
 
-            if let Some(discrepancy_events) = self.check_position_discrepancy(*key, venue_reports) {
+            if let Some(discrepancy_events) = self.check_position_discrepancy(
+                *key,
+                venue_reports,
+                missing_opening_price_deferrals.contains(key),
+            ) {
                 events.extend(discrepancy_events);
             }
         }
@@ -3369,7 +3434,11 @@ impl ExecutionManager {
                 continue;
             }
 
-            if let Some(discrepancy_events) = self.check_position_discrepancy(*key, venue_reports) {
+            if let Some(discrepancy_events) = self.check_position_discrepancy(
+                *key,
+                venue_reports,
+                missing_opening_price_deferrals.contains(key),
+            ) {
                 events.extend(discrepancy_events);
             }
         }
@@ -3953,6 +4022,7 @@ impl ExecutionManager {
         &mut self,
         key: InstrumentAccountKey,
         venue_reports: &[PositionStatusReport],
+        defer_missing_opening_price: bool,
     ) -> Option<Vec<OrderEventAny>> {
         let (instrument_id, account_id) = key;
         // Position reports can wait for trade collection across the expiry boundary
@@ -4022,11 +4092,28 @@ impl ExecutionManager {
             "Position discrepancy detected for {instrument_id}: cached_signed_qty={cached_signed_qty}, venue_signed_qty={venue_signed_qty}"
         );
 
-        let result = if let Some(instrument) = self.get_instrument(&instrument_id) {
-            self.create_position_discrepancy_events(key, &comparison, &instrument, ts_now)
+        let outcome = if let Some(instrument) = self.get_instrument(&instrument_id) {
+            self.create_position_discrepancy_events(
+                key,
+                &comparison,
+                &instrument,
+                ts_now,
+                defer_missing_opening_price,
+            )
         } else {
             log::debug!("Cannot reconcile position for {instrument_id}: instrument not in cache");
-            None
+            PositionDiscrepancyOutcome::Skipped
+        };
+
+        let result = match outcome {
+            PositionDiscrepancyOutcome::Events(events) => Some(events),
+            PositionDiscrepancyOutcome::DeferredPrice => {
+                log::debug!(
+                    "Deferring position reconciliation for {instrument_id}/{account_id}: no usable price"
+                );
+                return None;
+            }
+            PositionDiscrepancyOutcome::Skipped => None,
         };
 
         // Track retries when reconciliation didn't produce events
@@ -4057,7 +4144,8 @@ impl ExecutionManager {
         comparison: &PositionQuantityComparison,
         instrument: &InstrumentAny,
         ts_now: UnixNanos,
-    ) -> Option<Vec<OrderEventAny>> {
+        defer_missing_opening_price: bool,
+    ) -> PositionDiscrepancyOutcome {
         let (instrument_id, account_id) = key;
         let cached_positions = &comparison.cached_positions;
         let cached_signed_qty = comparison.cached_signed_qty;
@@ -4075,11 +4163,18 @@ impl ExecutionManager {
                 venue_report,
             )
         {
-            return None;
+            return PositionDiscrepancyOutcome::Skipped;
+        }
+
+        let venue_avg_px = venue_report.and_then(|report| report.avg_px_open);
+
+        if defer_missing_opening_price
+            && missing_positive_opening_price(cached_signed_qty, venue_signed_qty, venue_avg_px)
+        {
+            return PositionDiscrepancyOutcome::DeferredPrice;
         }
 
         let cached_avg_px = position_avg_px(cached_positions, divides_notional_by_price);
-        let venue_avg_px = venue_report.and_then(|r| r.avg_px_open);
         let venue_position_id = venue_report.and_then(|report| report.venue_position_id);
         let venue_ts_last = venue_report.map_or(ts_now, |r| r.ts_last);
 
@@ -4097,7 +4192,7 @@ impl ExecutionManager {
                 None => Some((None, None)),
             };
 
-            position_ids.and_then(|(close_position_id, open_position_id)| {
+            let reconciled = position_ids.and_then(|(close_position_id, open_position_id)| {
                 self.reconcile_cross_zero_position(
                     instrument,
                     account_id,
@@ -4110,7 +4205,12 @@ impl ExecutionManager {
                     ts_now,
                     venue_ts_last,
                 )
-            })
+            });
+
+            match reconciled {
+                Some(events) => PositionDiscrepancyOutcome::Events(events),
+                None => PositionDiscrepancyOutcome::Skipped,
+            }
         } else {
             let qty_diff = venue_signed_qty - cached_signed_qty;
             let order_side = if qty_diff > Decimal::ZERO {
@@ -4119,7 +4219,7 @@ impl ExecutionManager {
                 OrderSide::Sell
             };
 
-            let fill_px = reconciliation_fill_px(
+            let Some(fill_px) = reconciliation_fill_px(
                 instrument,
                 cached_signed_qty,
                 cached_avg_px,
@@ -4127,9 +4227,14 @@ impl ExecutionManager {
                 venue_avg_px,
                 venue_report.map_or_default(|report| report.avg_px_open_reconciliation),
                 venue_report.and_then(|report| report.avg_px_open_precision),
-            )?;
-            let quantity =
-                Quantity::from_decimal_dp(qty_diff.abs(), instrument.size_precision()).ok()?;
+            ) else {
+                return PositionDiscrepancyOutcome::Skipped;
+            };
+            let Some(quantity) =
+                Quantity::from_decimal_dp(qty_diff.abs(), instrument.size_precision()).ok()
+            else {
+                return PositionDiscrepancyOutcome::Skipped;
+            };
             let order_report = create_position_reconciliation_report(
                 instrument,
                 account_id,
@@ -4148,7 +4253,7 @@ impl ExecutionManager {
             );
 
             let events = self.handle_synthetic_order(&order_report, account_id, instrument);
-            Some(events)
+            PositionDiscrepancyOutcome::Events(events)
         }
     }
 
@@ -4254,6 +4359,7 @@ impl ExecutionManager {
         report: &PositionStatusReport,
         account_id: AccountId,
         instruments_with_unattributed_fills: &IndexSet<InstrumentId>,
+        defer_missing_opening_price: bool,
     ) -> Option<Vec<OrderEventAny>> {
         match report.venue_position_id {
             Some(venue_position_id) => self.reconcile_position_report_hedging(
@@ -4262,7 +4368,11 @@ impl ExecutionManager {
                 account_id,
                 instruments_with_unattributed_fills,
             ),
-            None => self.reconcile_position_report_netting(report, account_id),
+            None => self.reconcile_position_report_netting(
+                report,
+                account_id,
+                defer_missing_opening_price,
+            ),
         }
     }
 
@@ -4422,6 +4532,7 @@ impl ExecutionManager {
         &self,
         report: &PositionStatusReport,
         account_id: AccountId,
+        defer_missing_opening_price: bool,
     ) -> Option<Vec<OrderEventAny>> {
         let instrument_id = report.instrument_id;
 
@@ -4481,6 +4592,19 @@ impl ExecutionManager {
         if diff_qty.is_zero() {
             log::debug!(
                 "Difference quantity rounds to zero for {instrument_id}, skipping order generation"
+            );
+            return None;
+        }
+
+        if defer_missing_opening_price
+            && missing_positive_opening_price(
+                cached_signed_qty,
+                venue_signed_qty,
+                report.avg_px_open,
+            )
+        {
+            log::debug!(
+                "Deferring startup position recovery for {instrument_id}/{account_id}: missing average entry price for a positive position increase"
             );
             return None;
         }
@@ -5508,6 +5632,16 @@ struct TargetedOrderCandidate {
     order: OrderAny,
     responsible_clients: IndexSet<ClientId>,
     report: Option<OrderStatusReport>,
+}
+
+fn missing_positive_opening_price(
+    cached_signed_qty: Decimal,
+    venue_signed_qty: Decimal,
+    venue_avg_px: Option<Decimal>,
+) -> bool {
+    cached_signed_qty >= Decimal::ZERO
+        && venue_signed_qty > cached_signed_qty
+        && venue_avg_px.is_none()
 }
 
 fn reconciliation_fill_px(

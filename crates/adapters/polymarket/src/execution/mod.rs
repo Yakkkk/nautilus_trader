@@ -23,6 +23,7 @@ pub(crate) mod fill_tracker;
 pub(crate) mod pending;
 pub(crate) mod reconciliation;
 pub(crate) mod settlement;
+pub(crate) mod split_reconciliation;
 pub(crate) mod submitter;
 pub(crate) mod types;
 
@@ -51,7 +52,7 @@ use nautilus_common::{
     msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
-    Params, UnixNanos,
+    Params, UUID4, UnixNanos,
     collections::AtomicMap,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
@@ -123,6 +124,7 @@ pub struct PolymarketExecutionClient {
     pending_cancels: PendingCancelTracker,
     order_contexts: Arc<OrderContextRegistry>,
     collateral_locks: Arc<Mutex<collateral::CollateralLocks>>,
+    split_reconciliation: Option<Arc<split_reconciliation::SplitReconciliation>>,
     fill_tracker: Arc<OrderFillTrackerMap>,
     settlement: Arc<SettlementRegistry>,
     ws_dispatch_state: Arc<Mutex<WsDispatchState>>,
@@ -158,6 +160,10 @@ impl PolymarketExecutionClient {
             &signer_address,
             secrets.funder.as_deref(),
         )?;
+        let deposit_wallet = config
+            .split_reconciliation_enabled
+            .then(|| parse_address(&maker_address, "funder"))
+            .transpose()?;
         let http_client = PolymarketClobHttpClient::new_with_proxy(
             secrets.credential.clone(),
             signer_address.clone(),
@@ -199,6 +205,29 @@ impl PolymarketExecutionClient {
         };
 
         let settlement = Arc::new(SettlementRegistry::new(core.account_id));
+        let collateral_locks = Arc::new(Mutex::new(collateral::CollateralLocks::new(
+            config.split_reconciliation_enabled,
+        )));
+        let clock = get_atomic_clock_realtime();
+        let pusd = get_pusd_currency();
+        let emitter = ExecutionEventEmitter::new(
+            clock,
+            core.trader_id,
+            core.account_id,
+            AccountType::Cash,
+            Some(pusd),
+        );
+        let split_reconciliation = deposit_wallet
+            .map(|deposit_wallet| {
+                split_reconciliation::register(
+                    core.account_id,
+                    deposit_wallet,
+                    Arc::clone(&collateral_locks),
+                    Arc::clone(&settlement),
+                    emitter.clone(),
+                )
+            })
+            .transpose()?;
 
         let submitter = OrderSubmitter::new(
             http_client.clone(),
@@ -219,16 +248,6 @@ impl PolymarketExecutionClient {
             Some(*POLYMARKET_VENUE),
             USER_STREAMS_ENDPOINT,
         ));
-
-        let clock = get_atomic_clock_realtime();
-        let pusd = get_pusd_currency();
-        let emitter = ExecutionEventEmitter::new(
-            clock,
-            core.trader_id,
-            core.account_id,
-            AccountType::Cash,
-            Some(pusd),
-        );
 
         let session_tasks = TaskGroup::new();
         let pending_tasks = TaskGroup::new();
@@ -260,7 +279,8 @@ impl PolymarketExecutionClient {
             pending_submits: PendingSubmitTracker::default(),
             pending_cancels: PendingCancelTracker::default(),
             order_contexts: Arc::new(OrderContextRegistry::default()),
-            collateral_locks: Arc::new(Mutex::new(collateral::CollateralLocks::default())),
+            collateral_locks,
+            split_reconciliation,
             fill_tracker: Arc::new(OrderFillTrackerMap::new()),
             settlement,
             ws_dispatch_state: Arc::new(Mutex::new(WsDispatchState::default())),
@@ -398,6 +418,24 @@ impl ExecutionClient for PolymarketExecutionClient {
     // API balance without a trade, so a missing balance is not evidence of a flat position.
     fn provides_bulk_position_coverage(&self, _instrument_id: InstrumentId) -> bool {
         false
+    }
+
+    fn external_fills_may_open_positions(&self) -> bool {
+        self.split_reconciliation.is_some()
+    }
+
+    fn defers_missing_opening_price(&self) -> bool {
+        self.split_reconciliation.is_some()
+    }
+
+    fn position_reconciliation_is_current(
+        &self,
+        command_id: UUID4,
+        key: (InstrumentId, AccountId),
+    ) -> bool {
+        self.split_reconciliation
+            .as_ref()
+            .is_none_or(|split| split.position_reconciliation_is_current(command_id, key))
     }
 
     fn generate_account_state(
@@ -620,7 +658,7 @@ impl ExecutionClient for PolymarketExecutionClient {
                 self.settlement
                     .ensure_resolved(cmd.instrument_id, "position status reports")
             },
-            self.generate_position_status_reports_impl(cmd),
+            Box::pin(self.generate_position_status_reports_impl(cmd)),
         )
         .await
     }

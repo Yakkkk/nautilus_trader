@@ -1023,9 +1023,24 @@ impl LiveNode {
             color = LogColor::Blue
         );
 
+        let position_checks_enabled = self
+            .config
+            .exec_engine
+            .position_check_interval_secs
+            .is_some_and(|secs| secs > 0.0);
+        let defer_missing_opening_price = position_checks_enabled
+            && self.exec_clients.iter().any(|client| {
+                client.client_id() == mass_status.client_id
+                    && client.account_id() == mass_status.account_id
+                    && client.defers_missing_opening_price()
+            });
         let result = self
             .exec_manager
-            .reconcile_execution_mass_status(mass_status, &self.kernel.exec_engine);
+            .reconcile_execution_mass_status_with_price_deferral(
+                mass_status,
+                &self.kernel.exec_engine,
+                defer_missing_opening_price,
+            );
 
         anyhow::ensure!(
             self.kernel
@@ -1663,11 +1678,14 @@ impl LiveNode {
                     match result {
                         ReportTaskOutcome::Completed(PositionReportTaskResult::Positions(result)) => {
                             if !is_shutting_down {
+                                self.drain_exec_events_before_reconciliation(receivers.exec_evt);
                                 let result = result.finish();
+                                self.drain_exec_events_before_reconciliation(receivers.exec_evt);
                                 position_report_task = self.handle_position_report_result(result);
                             }
                         }
                         ReportTaskOutcome::Completed(PositionReportTaskResult::Fills { position_result, collection }) => {
+                            self.drain_exec_events_before_reconciliation(receivers.exec_evt);
                             let reports = collection.finish();
                             self.handle_position_fill_report_result(PositionFillReportResult {
                                 position_result,

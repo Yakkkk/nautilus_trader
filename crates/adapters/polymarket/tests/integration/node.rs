@@ -16,6 +16,7 @@
 //! Full-`LiveNode` smoke tests for the Polymarket execution adapter.
 
 mod reconciliation_bench;
+mod split_reconciliation;
 
 use std::{
     net::SocketAddr,

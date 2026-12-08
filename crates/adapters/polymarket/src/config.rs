@@ -697,6 +697,9 @@ pub struct PolymarketExecutionClientConfig {
     /// Selects owner or delegated session signing.
     #[builder(default)]
     pub signer_type: PolymarketSignerType,
+    /// Enables wallet balance reconciliation for split operations on this Deposit Wallet.
+    #[builder(default)]
+    pub split_reconciliation_enabled: bool,
     pub base_url_http: Option<String>,
     pub base_url_ws: Option<String>,
     pub base_url_data_api: Option<String>,
@@ -732,6 +735,7 @@ nautilus_core::impl_pyo3_config_getters!(PolymarketExecutionClientConfig {
     funder: Option<String>,
     signature_type: PolymarketSignatureType,
     signer_type: PolymarketSignerType,
+    split_reconciliation_enabled: bool,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     base_url_data_api: Option<String>,
@@ -781,6 +785,14 @@ impl PolymarketExecutionClientConfig {
     }
 
     pub(crate) fn validate_signer(&self) -> anyhow::Result<()> {
+        if self.split_reconciliation_enabled {
+            anyhow::ensure!(
+                self.signer_type == PolymarketSignerType::Owner
+                    && self.signature_type == PolymarketSignatureType::Poly1271,
+                "Split reconciliation requires a POLY_1271 Owner Deposit Wallet"
+            );
+        }
+
         if self.signer_type == PolymarketSignerType::Session {
             anyhow::ensure!(
                 self.signature_type == PolymarketSignatureType::Poly1271,

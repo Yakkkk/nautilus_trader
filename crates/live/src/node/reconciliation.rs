@@ -322,6 +322,7 @@ impl LiveNode {
 
         let mut fallback_keys = IndexSet::new();
         let mut dispatches = 0;
+        let command_id = position_result.check.command.command_id;
 
         for (key, reports) in reports {
             if !self
@@ -450,7 +451,15 @@ impl LiveNode {
             }
 
             if !blocked && !applied_fill {
-                fallback_keys.insert(key);
+                if self.position_reconciliation_is_current(command_id, key) {
+                    fallback_keys.insert(key);
+                } else {
+                    log::debug!(
+                        "Deferring synthetic position reconciliation for {}/{}: client state changed during report collection",
+                        key.0,
+                        key.1,
+                    );
+                }
             } else if !blocked {
                 log::debug!(
                     "Deferring synthetic position reconciliation for {}/{} until the next fresh position report after applying authoritative fills",
@@ -464,14 +473,38 @@ impl LiveNode {
             return;
         }
 
+        let missing_opening_price_deferrals = fallback_keys
+            .iter()
+            .filter(|key| {
+                self.exec_clients.iter().any(|client| {
+                    client.account_id() == key.1
+                        && client.handles_order_venue(key.0.venue)
+                        && client.defers_missing_opening_price()
+                })
+            })
+            .copied()
+            .collect::<IndexSet<_>>();
         position_result.retain_keys(&fallback_keys);
-        let events = self.exec_manager.reconcile_position_reports(
-            &position_result.check,
-            position_result.reports,
-            &position_result.queried_clients,
-            &position_result.failed_clients,
-        );
+        let events = self
+            .exec_manager
+            .reconcile_position_reports_with_price_deferral(
+                &position_result.check,
+                position_result.reports,
+                &position_result.queried_clients,
+                &position_result.failed_clients,
+                &missing_opening_price_deferrals,
+            );
         self.process_reconciliation_events(&events);
+    }
+
+    fn position_reconciliation_is_current(
+        &self,
+        command_id: UUID4,
+        key: InstrumentAccountKey,
+    ) -> bool {
+        self.exec_clients
+            .iter()
+            .all(|client| client.position_reconciliation_is_current(command_id, key))
     }
 
     /// Clears cancelled targeted queries.

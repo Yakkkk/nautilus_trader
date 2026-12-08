@@ -668,6 +668,69 @@ Call `wait()` once to poll until a `PolymarketPositionOutcome` is available.
 A second `wait()` on the same Python handle raises. The
 handle retains its `transaction_id` after waiting starts, including after cancellation or an error.
 
+### Reconcile splits in a live node
+
+Enable `split_reconciliation_enabled` on the Polymarket execution client for the Owner account.
+Configure a positive `position_check_interval_secs` and enable `generate_missing_orders` on the
+live execution engine. Include both outcomes in the node's instrument and reconciliation scope.
+After building the node, bind the position client to the execution account's `AccountId` with
+`bind_split_reconciliation`. Both clients must use the same Deposit Wallet. In Rust the binding
+method returns the bound client. In Python it updates the client in place.
+
+Subscribe to `polymarket_split_complete` to read the split deltas in
+`on_signal`. The signal's value is a JSON object with `account_id`, `condition_id`,
+`transaction_id`, `legs`, and `pusd_delta`. `legs` contains one object per outcome with
+`instrument_id` and a positive `quantity_delta`; `pusd_delta` is the negative pUSD debit. Both
+values are decimal strings.
+
+The signal fires once per confirmed transaction ID in the process as soon as the Relayer reports
+confirmation, after the node has subtracted the exact submitted split amount from the current
+local pUSD total. It does not wait for a CLOB balance GET, a Data API position response, a fill
+query, an additional RPC, or a fixed delay. If periodic reconciliation already applied the wallet
+debit, the callback can temporarily show a further subtraction (for example 37.75 to 35.50); the
+next ordinary balance refresh restores the remote total. Remote balances and formal positions can
+still show the pre-split state when the callback runs. The deltas come from the submitted split
+amount, not from Data API approximate sizes, cached positions, or later CLOB readings. The same
+debit is projected into the collateral used by fee-adjusted market BUY planning until the next
+applied account refresh, so a BUY prepared against a pre-split CLOB total in that window sees the
+effective reduction.
+
+If the submit response includes a transaction ID and is still pending, the node starts querying
+the Relayer independently of the position cycle. It makes up to 20 attempts, starting
+immediately and waiting one second after each request before sending the next. Periodic
+reconciliation continues processing balances, positions, and fills while the submission or
+confirmation is pending. The position cycle takes over queries for the transaction ID as soon
+as fast polling ends if the transaction is still pending.
+
+PnL continues to aggregate the portion already booked into the account cache; a position still
+waiting for a valid opening price is omitted until normal reconciliation applies it. Missing Data
+API rows, invalid average prices, or Data API/CLOB conflicts only defer the corresponding formal
+position and synthetic fill. They do not suppress this completion signal or the real fill path.
+
+The CLOB reads and the local pUSD projection are not atomic. Live samples recorded one CTF and one
+V2 split reaching CLOB leg and pUSD updates, but they do not prove that a successful GET returns a
+fresh value. The adapter does not add an RPC query or fixed wait to prove freshness: the next
+successfully applied CLOB account refresh replaces the local debit projection and is accepted at face
+value, including when it still reports the pre-split total; the adapter does not add a SELL proceeds
+ledger or infer freshness from unchanged values. Calculated availability can therefore be higher or briefly lower
+until the CLOB service catches up. Other wallet activity concurrent with the split cannot be
+attributed authoritatively from these inputs. If the Data API position response is unavailable,
+known open legs in the cache are still checked against their CLOB balances so that partial or zero
+quantities can converge independently. If the conditional update request fails but the CLOB GET
+succeeds, that reading remains usable for partial convergence but is not evidence of freshness.
+
+Periodic reconciliation is the only follow-up after confirmation; there is no separate directed
+round. A confirmed split with a transaction ID remains in the split reporting scope until ordinary
+wallet rows or cached positions cover its legs. A split without a transaction ID, or an old split
+that first becomes visible after a restart, converges through ordinary wallet reports and cached
+positions and does not require retained split tracking across the restart. Position reports force
+the CLOB collateral update when the local total has yet to be loaded, after applying a local split
+debit, or while releasing confirmed BUY spend. Other checks use the ordinary collateral read.
+An opening position or an increase to an existing position with no usable average price in the Data
+API is deferred during periodic and startup reconciliation until an average price becomes
+available. Reductions, flat observations, and real fills continue normally. Strategies can observe
+individual position and account updates through their usual events.
+
 ### Outcomes and errors
 
 | `PolymarketPositionOutcome.status` | Meaning                             |
@@ -3349,6 +3412,7 @@ Class/struct: `PolymarketExecutionClientConfig`.
 | `retry_delay_initial_ms`                            | `1,000`               | Initial retry delay in milliseconds.                                                                                  |
 | `retry_delay_max_ms`                                | `10,000`              | Maximum retry delay in milliseconds.                                                                                  |
 | `heartbeat_enabled`                                 | `false`               | Send an authenticated order-safety heartbeat immediately after execution readiness and every five seconds thereafter. |
+| `split_reconciliation_enabled`                      | `false`               | Enable in-process Deposit Wallet split reconciliation (`Poly1271` with configured `funder` required).                 |
 | `transport_backend`                                 | `Sockudo`             | WebSocket transport implementation.                                                                                   |
 | `instrument_config`                                 | `None`                | Same `PolymarketInstrumentProviderConfig` as the data client. Unmapped records use its `load_ids`.                    |
 

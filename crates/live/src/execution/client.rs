@@ -46,7 +46,7 @@ use nautilus_common::{
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
 };
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
@@ -423,6 +423,16 @@ impl ExecutionClient for LiveExecutionClient {
             .provides_bulk_position_coverage(instrument_id)
     }
 
+    fn position_reconciliation_is_current(
+        &self,
+        command_id: UUID4,
+        key: (InstrumentId, AccountId),
+    ) -> bool {
+        self.client
+            .borrow()
+            .position_reconciliation_is_current(command_id, key)
+    }
+
     fn settles_contract_expirations(&self) -> bool {
         self.client.borrow().settles_contract_expirations()
     }
@@ -601,6 +611,14 @@ impl ExecutionClient for LiveExecutionClient {
 
     fn requires_authoritative_fills(&self) -> bool {
         self.client.borrow().requires_authoritative_fills()
+    }
+
+    fn external_fills_may_open_positions(&self) -> bool {
+        self.client.borrow().external_fills_may_open_positions()
+    }
+
+    fn defers_missing_opening_price(&self) -> bool {
+        self.client.borrow().defers_missing_opening_price()
     }
 }
 

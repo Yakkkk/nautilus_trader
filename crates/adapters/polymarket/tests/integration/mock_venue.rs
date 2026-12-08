@@ -118,7 +118,7 @@ impl RequestGate {
         self.started.load(Ordering::Acquire)
     }
 
-    async fn wait(&self) {
+    pub(super) async fn wait(&self) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
@@ -154,6 +154,8 @@ pub(super) struct TestServerState {
     pub(super) balance_response_status: Arc<tokio::sync::Mutex<StatusCode>>,
     pub(super) balance_update_status: Arc<tokio::sync::Mutex<StatusCode>>,
     pub(super) balance_response: Arc<tokio::sync::Mutex<Value>>,
+    pub(super) conditional_balances: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
+    pub(super) balance_updates: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     pub(super) balance_response_gate: Arc<RequestGate>,
     pub(super) order_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     pub(super) order_response_status: Arc<tokio::sync::Mutex<StatusCode>>,
@@ -210,9 +212,13 @@ pub(super) struct TestServerState {
     pub(super) single_order_get_count: Arc<AtomicUsize>,
     pub(super) single_order_request_gate: Arc<RequestGate>,
     pub(super) trades_response_override: Arc<tokio::sync::Mutex<Option<Value>>>,
+    pub(super) trades_request_gate: Arc<RequestGate>,
     pub(super) trades_response_by_id: Arc<tokio::sync::Mutex<HashMap<String, (StatusCode, Value)>>>,
     pub(super) trades_filter_after: Arc<AtomicBool>,
     pub(super) positions_response_override: Arc<tokio::sync::Mutex<Option<Value>>>,
+    pub(super) positions_response_status: Arc<tokio::sync::Mutex<StatusCode>>,
+    pub(super) positions_get_count: Arc<AtomicUsize>,
+    pub(super) positions_request_gate: Arc<RequestGate>,
     pub(super) user_frames: tokio::sync::broadcast::Sender<String>,
     pub(super) user_socket_count: Arc<AtomicUsize>,
     pub(super) user_upgrade_gate: Arc<RequestGate>,
@@ -241,6 +247,8 @@ impl Default for TestServerState {
             balance_response_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
             balance_update_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
             balance_response_gate: Arc::new(RequestGate::default()),
+            conditional_balances: Arc::default(),
+            balance_updates: Arc::default(),
             balance_response: Arc::new(tokio::sync::Mutex::new(load_json(
                 "http_balance_allowance_collateral.json",
             ))),
@@ -299,9 +307,13 @@ impl Default for TestServerState {
             single_order_get_count: Arc::new(AtomicUsize::new(0)),
             single_order_request_gate: Arc::new(RequestGate::default()),
             trades_response_override: Arc::new(tokio::sync::Mutex::new(None)),
+            trades_request_gate: Arc::default(),
             trades_response_by_id: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             trades_filter_after: Arc::new(AtomicBool::new(false)),
             positions_response_override: Arc::new(tokio::sync::Mutex::new(None)),
+            positions_response_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
+            positions_get_count: Arc::default(),
+            positions_request_gate: Arc::default(),
             book_response_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
             book_response: Arc::new(tokio::sync::Mutex::new(Some(json!({
                 "bids": [
@@ -433,6 +445,7 @@ async fn handle_get_trades(
         .get("after")
         .and_then(|value| value.parse::<u64>().ok());
     state.trade_queries.lock().await.push(query.clone());
+    state.trades_request_gate.wait().await;
     let trade_id = query.get("id").cloned();
     *state.last_query.lock().await = query;
 
@@ -476,7 +489,7 @@ async fn handle_get_balance(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let status = *state.balance_response_status.lock().await;
-    state.balance_queries.lock().await.push(query);
+    state.balance_queries.lock().await.push(query.clone());
     *state.last_path.lock().await = uri.path().to_string();
     state
         .startup_request_paths
@@ -487,7 +500,20 @@ async fn handle_get_balance(
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let response = state.balance_response.lock().await.clone();
+    let response = if let Some(token_id) = query.get("token_id") {
+        let Some(response) = state
+            .conditional_balances
+            .lock()
+            .await
+            .get(token_id)
+            .cloned()
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        response
+    } else {
+        state.balance_response.lock().await.clone()
+    };
     state.balance_response_gate.wait().await;
     (status, Json(response)).into_response()
 }
@@ -498,7 +524,8 @@ async fn handle_update_balance(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let status = *state.balance_update_status.lock().await;
-    state.balance_queries.lock().await.push(query);
+    state.balance_queries.lock().await.push(query.clone());
+    state.balance_updates.lock().await.push(query);
     state
         .startup_request_paths
         .lock()
@@ -954,22 +981,29 @@ async fn handle_health() -> impl IntoResponse {
     StatusCode::OK
 }
 
-async fn handle_get_positions(State(state): State<TestServerState>) -> impl IntoResponse {
+async fn handle_get_positions(State(state): State<TestServerState>) -> Response {
+    state.positions_get_count.fetch_add(1, Ordering::Release);
     // Overrides carry the page's rows; the envelope is the v2 response shape.
-    Json(json!({
-        "data": state
-            .positions_response_override
-            .lock()
-            .await
-            .clone()
-            .unwrap_or_else(|| json!([])),
-        "pagination": {
-            "limit": 500,
-            "offset": 0,
-            "has_more": false,
-            "next_cursor": null,
-        },
-    }))
+    let rows = state
+        .positions_response_override
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| json!([]));
+    state.positions_request_gate.wait().await;
+    (
+        *state.positions_response_status.lock().await,
+        Json(json!({
+            "data": rows,
+            "pagination": {
+                "limit": 500,
+                "offset": 0,
+                "has_more": false,
+                "next_cursor": null,
+            },
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_get_market(

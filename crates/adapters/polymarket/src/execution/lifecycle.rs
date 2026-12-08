@@ -990,6 +990,11 @@ impl PolymarketExecutionClient {
             return;
         }
 
+        if let Some(split) = &self.split_reconciliation
+            && let Err(e) = split.activate()
+        {
+            log::error!("Cannot activate split reconciliation: {e}");
+        }
         self.stopping.store(false, Ordering::Release);
         let sender = get_exec_event_sender();
         self.emitter.set_sender(sender);
@@ -1016,6 +1021,10 @@ impl PolymarketExecutionClient {
         self.clear_position_event_subscription();
         self.clear_settlement_observers();
 
+        if let Some(split) = &self.split_reconciliation {
+            split.shutdown();
+        }
+
         self.ws_client.begin_shutdown();
 
         self.core.set_stopped();
@@ -1039,6 +1048,10 @@ impl PolymarketExecutionClient {
         self.neg_risk_index.store(AHashMap::new());
         *self.instruments_pending.borrow_mut() = Some(Vec::new());
         self.collateral_locks.lock().clear_session();
+
+        if let Some(split) = &self.split_reconciliation {
+            split.clear();
+        }
         self.ws_dispatch_state.lock().reset_session();
         self.settlement.clear();
     }

@@ -874,18 +874,21 @@ mod tests {
 
     use ahash::AHashSet;
     use axum::{
-        Router,
+        Json, Router,
         http::StatusCode,
-        routing::{delete, post},
+        routing::{delete, get, post},
     };
-    use nautilus_core::string::secret::SecretString;
+    use nautilus_common::messages::ExecutionEvent;
+    use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
+    use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
-        enums::OrderSide,
-        identifiers::{AccountId, ClientOrderId},
+        enums::{AccountType, OrderSide},
+        identifiers::{AccountId, ClientOrderId, TradeId, TraderId},
         types::Money,
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -893,7 +896,9 @@ mod tests {
             credential::{Credential, EvmPrivateKey},
             enums::PolymarketSignatureType,
         },
-        execution::settlement::registry::tests::force_trade_fault,
+        execution::{
+            reports::fetch_and_emit_account_state, settlement::registry::tests::force_trade_fault,
+        },
         http::{
             models::ClobBookLevel,
             rate_limits::{PolymarketRateLimiter, RateLimitHeaders, TradingBucket},
@@ -945,6 +950,108 @@ mod tests {
         assert_eq!(sell.price, dec!(0.505));
         assert_eq!(sell.signed_amount, dec!(10));
         assert_eq!(sell.tick_decimals, 3);
+    }
+
+    #[tokio::test]
+    async fn split_debit_reduces_reported_free_balance_and_market_buy_plan() {
+        let updates = Arc::new(AtomicUsize::new(0));
+        let updates_route = Arc::clone(&updates);
+        let app = Router::new()
+            .route(
+                "/book",
+                get(|| async {
+                    Json(json!({
+                        "bids": [],
+                        "asks": [{"price": "0.50", "size": "200"}],
+                        "tick_size": "0.01",
+                    }))
+                }),
+            )
+            .route(
+                "/balance-allowance",
+                get(|| async { Json(json!({"balance": "100000000"})) }),
+            )
+            .route(
+                "/balance-allowance/update",
+                get(move || {
+                    let updates = Arc::clone(&updates_route);
+                    async move {
+                        updates.fetch_add(1, Ordering::AcqRel);
+                        Json(json!({}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let account_id = AccountId::from("POLYMARKET-001");
+        let settlement = Arc::new(SettlementRegistry::new(account_id));
+        let submitter = submission_test_client(
+            format!("http://{address}"),
+            "0x1111111111111111111111111111111111111111".to_string(),
+            settlement.clone(),
+        );
+        let clock = get_atomic_clock_realtime();
+        let mut emitter = ExecutionEventEmitter::new(
+            clock,
+            TraderId::from("TRADER-001"),
+            account_id,
+            AccountType::Cash,
+            Some(get_pusd_currency()),
+        );
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let mut locks = CollateralLocks::new(true);
+        let baseline = locks.begin_refresh(&settlement);
+        locks
+            .apply_refresh(baseline, Money::from("100 pUSD"), UnixNanos::from(1))
+            .unwrap();
+        locks.note_buy_spend(
+            TradeId::from("BUY-1"),
+            Money::from("8 pUSD"),
+            UnixNanos::from(2),
+            false,
+        );
+        locks
+            .apply_split_debit(Money::from("10 pUSD"), |_| Ok(()))
+            .unwrap()
+            .expect("the local collateral total is available");
+        let locks = Mutex::new(locks);
+
+        let plan = submitter
+            .prepare_market_buy(
+                "123",
+                dec!(90),
+                Decimal::ZERO,
+                Decimal::ONE,
+                PolymarketSignatureType::Poly1271,
+                &locks,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.price, dec!(0.50));
+        assert_eq!(plan.signed_amount, dec!(82));
+        assert_eq!(updates.load(Ordering::Acquire), 0);
+
+        fetch_and_emit_account_state(
+            &submitter.http_client,
+            &emitter,
+            clock,
+            PolymarketSignatureType::Poly1271,
+            &locks,
+            &settlement,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(updates.load(Ordering::Acquire), 1);
+        let ExecutionEvent::Account(state) = events.try_recv().unwrap() else {
+            panic!("expected the refreshed account state");
+        };
+        assert_eq!(state.balances[0].total.as_decimal(), dec!(100));
+        assert_eq!(state.balances[0].locked.as_decimal(), dec!(8));
+        assert_eq!(state.balances[0].free.as_decimal(), dec!(92));
     }
 
     fn level(price: &str, size: &str) -> ClobBookLevel {

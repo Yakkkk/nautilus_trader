@@ -25,16 +25,19 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    UnixNanos, collections::AtomicMap, string::secret::SecretString, time::AtomicTime,
+    UnixNanos,
+    collections::AtomicMap,
+    string::secret::SecretString,
+    time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType},
+    enums::{OrderSide, OrderStatus, OrderType, PositionSide},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Currency, Quantity},
+    types::{AccountBalance, Currency, Money, Quantity},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -42,7 +45,7 @@ use ustr::Ustr;
 
 use super::{
     PolymarketExecutionClient,
-    collateral::{AppliedBalance, CollateralLocks},
+    collateral::{AppliedBalance, CollateralLocks, RefreshTicket},
     parse::{
         parse_balance_allowance, recovered_terminal_order_status, sum_filled_quantity,
         weighted_average_price,
@@ -52,20 +55,27 @@ use super::{
         apply_fill_time_filters, apply_logical_order_quantity, build_fill_reports_from_trades,
         build_reconciliation_position_reports, build_target_order_report,
         cap_order_report_filled_qty, collect_fill_reports_from_trades, filter_unsupported_orders,
-        filter_unsupported_positions, instrument_id_from_market_token,
+        filter_unsupported_positions, instrument_id_from_market_token, instrument_in_report_scope,
         normalize_terminal_order_report_quantity, order_status_recovery_status,
         order_status_scope_awaits_application, position_in_report_scope, trade_touches_venue_order,
         venue_leg_filled_before_and_quantity, without_order_status_pending_trades,
     },
     responses::confirm_modify_replacement,
     settlement::{SettlementRegistry, registry::CollectedFillReports},
+    split_reconciliation::{
+        SplitLeg, SplitReconciliation, SplitReportGate, explicit_conditional_quantity_report,
+        fetch_conditional_balances,
+    },
 };
 use crate::{
-    common::enums::{PolymarketSignatureType, PolymarketSignerType},
+    common::{
+        consts::{MARKET_VERSION_KEY, MARKET_VERSION_V2, USDC_DECIMALS},
+        enums::{PolymarketSignatureType, PolymarketSignerType},
+    },
     http::{
         clob::PolymarketClobHttpClient,
         data_api::PolymarketDataApiHttpClient,
-        query::{GetBalanceAllowanceParams, GetTradesParams},
+        query::{AssetType, GetBalanceAllowanceParams, GetTradesParams},
     },
     websocket::dispatch::{
         ModifyPromotion, WsDispatchContext, WsDispatchState, apply_uncertain_order_evidence,
@@ -253,7 +263,6 @@ impl PolymarketExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> ExecutionReportTask<Vec<PositionStatusReport>> {
-        let client = self.report_client();
         let state = self.report_state();
         let command = cmd.clone();
         let instrument_id = cmd.instrument_id;
@@ -262,6 +271,26 @@ impl PolymarketExecutionClient {
             .settlement
             .ensure_resolved(instrument_id, "position status reports");
 
+        if let Some(split) = &self.split_reconciliation {
+            let split = Arc::clone(split);
+            let collection =
+                self.collect_split_position_reports(Arc::clone(&split), command, scope);
+
+            return ExecutionReportTask::new(
+                async move {
+                    gate?;
+                    Ok(collection.await)
+                },
+                move |collected| {
+                    state
+                        .settlement
+                        .ensure_resolved(instrument_id, "position status reports")?;
+                    state.finish_split_position_status_reports(collected, &split)
+                },
+            );
+        }
+
+        let client = self.report_client();
         ExecutionReportTask::new(
             async move {
                 gate?;
@@ -928,12 +957,41 @@ impl PolymarketExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        if let Some(split) = &self.split_reconciliation {
+            let collected = self
+                .collect_split_position_reports(
+                    Arc::clone(split),
+                    cmd.clone(),
+                    self.resolved_balance_scope(),
+                )
+                .await;
+            return self
+                .report_state()
+                .finish_split_position_status_reports(collected, split);
+        }
+
         let collected = self
             .report_client()
             .collect_position_status_reports(cmd, self.resolved_balance_scope())
             .await?;
         self.report_state()
             .finish_position_status_reports(collected)
+    }
+
+    fn collect_split_position_reports(
+        &self,
+        split: Arc<SplitReconciliation>,
+        command: GeneratePositionStatusReports,
+        balance_scope: ResolvedBalanceScope,
+    ) -> impl std::future::Future<Output = SplitCollectedPositionReports> + Send + 'static {
+        collect_split_position_reports(
+            split,
+            self.report_client(),
+            command,
+            balance_scope,
+            self.config.signature_type,
+            self.cached_split_legs(),
+        )
     }
 
     pub(super) async fn generate_mass_status_impl(
@@ -1010,6 +1068,29 @@ impl PolymarketExecutionClient {
     pub(super) fn resolved_balance_scope(&self) -> ResolvedBalanceScope {
         ResolvedBalanceScope::from_cache(&self.core.cache(), self.core.venue, self.core.account_id)
     }
+
+    fn cached_split_legs(&self) -> Vec<SplitLeg> {
+        let cache = self.core.cache();
+        let mut legs = AHashMap::new();
+
+        for position in cache.positions_open(
+            Some(&self.core.venue),
+            None,
+            None,
+            Some(&self.core.account_id),
+            None,
+        ) {
+            let Some(instrument) = cache.instrument(&position.instrument_id) else {
+                continue;
+            };
+
+            if let Some(leg) = split_leg_from_instrument(instrument) {
+                legs.entry(leg.instrument_id).or_insert(leg);
+            }
+        }
+
+        legs.into_values().collect()
+    }
 }
 
 struct PolymarketReportClient {
@@ -1047,6 +1128,178 @@ struct CollectedOrderReport {
 struct CollectedPositionReports {
     reports: Vec<(PositionStatusReport, bool)>,
     excluded: Vec<(InstrumentId, bool)>,
+}
+
+struct SplitCollectedPositionReports {
+    gate: SplitReportGate,
+    reports: anyhow::Result<CollectedPositionReports>,
+    ticket: RefreshTicket,
+    total: Option<Decimal>,
+    conditional: AHashMap<InstrumentId, Decimal>,
+    legs: Vec<SplitLeg>,
+    covered_legs: AHashSet<InstrumentId>,
+}
+
+async fn collect_split_position_reports(
+    split: Arc<SplitReconciliation>,
+    client: PolymarketReportClient,
+    command: GeneratePositionStatusReports,
+    balance_scope: ResolvedBalanceScope,
+    signature_type: PolymarketSignatureType,
+    cached_legs: Vec<SplitLeg>,
+) -> SplitCollectedPositionReports {
+    let gate = split.begin_report(command.command_id).await;
+    let (ticket, refresh_collateral) = split.begin_collateral_refresh();
+    let total =
+        match fetch_collateral_balance(&client.http_client, signature_type, refresh_collateral)
+            .await
+        {
+            Ok(total) => Some(total),
+            Err(e) => {
+                log::warn!("Failed to refresh Polymarket collateral for split reconciliation: {e}");
+                None
+            }
+        };
+    let reports = client
+        .collect_position_status_reports(&command, balance_scope)
+        .await;
+    let instrument_filter = command.instrument_id;
+    let load_ids = client.load_ids.as_deref();
+    let leg_in_scope =
+        |instrument_id| instrument_in_report_scope(instrument_id, instrument_filter, load_ids);
+
+    let mut reported = AHashSet::new();
+    let mut covered_legs = AHashSet::new();
+
+    if let Ok(collected) = &reports {
+        for (report, _) in &collected.reports {
+            reported.insert(report.instrument_id);
+            if report.signed_decimal_qty.is_zero() || report.avg_px_open.is_some() {
+                covered_legs.insert(report.instrument_id);
+            }
+        }
+    }
+
+    let mut legs = gate
+        .legs
+        .iter()
+        .filter(|leg| leg_in_scope(leg.instrument_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut seen = legs
+        .iter()
+        .map(|leg| leg.instrument_id)
+        .collect::<AHashSet<_>>();
+
+    for leg in cached_legs {
+        if !leg_in_scope(leg.instrument_id) {
+            continue;
+        }
+
+        covered_legs.insert(leg.instrument_id);
+
+        if reported.contains(&leg.instrument_id) {
+            continue;
+        }
+
+        if seen.insert(leg.instrument_id) {
+            legs.push(leg);
+        }
+    }
+    let conditional = fetch_conditional_balances(&client.http_client, signature_type, &legs).await;
+
+    SplitCollectedPositionReports {
+        gate,
+        reports,
+        ticket,
+        total,
+        conditional,
+        legs,
+        covered_legs,
+    }
+}
+
+fn apply_split_report_state(
+    collected: &mut CollectedPositionReports,
+    account_id: AccountId,
+    conditional: &AHashMap<InstrumentId, Decimal>,
+    legs: &[SplitLeg],
+    ts: UnixNanos,
+) -> anyhow::Result<AHashSet<InstrumentId>> {
+    let tolerance = crate::common::consts::POSITION_RECONCILIATION_TOLERANCE;
+    let mut conflicted = AHashSet::new();
+
+    for (report, _) in &mut collected.reports {
+        let Some(observed) = conditional.get(&report.instrument_id).copied() else {
+            continue;
+        };
+
+        if (report.signed_decimal_qty.abs() - observed).abs() > tolerance {
+            conflicted.insert(report.instrument_id);
+            continue;
+        }
+
+        if observed.is_zero() {
+            report.position_side = PositionSide::Flat;
+            report.quantity = Quantity::zero(report.quantity.precision);
+            report.signed_decimal_qty = Decimal::ZERO;
+        } else {
+            report.quantity = Quantity::from_decimal_dp(observed, USDC_DECIMALS as u8)?;
+            report.signed_decimal_qty = if report.is_short() {
+                -observed
+            } else {
+                observed
+            };
+        }
+    }
+
+    if !conflicted.is_empty() {
+        log::debug!(
+            "Blocking synthetic reconciliation for Polymarket positions conflicting with conditional balances: {conflicted:?}"
+        );
+    }
+
+    let reported: AHashSet<_> = collected
+        .reports
+        .iter()
+        .map(|(report, _)| report.instrument_id)
+        .collect();
+
+    for leg in legs {
+        if reported.contains(&leg.instrument_id) {
+            continue;
+        }
+
+        let Some(quantity) = conditional.get(&leg.instrument_id).copied() else {
+            continue;
+        };
+
+        collected.reports.push((
+            explicit_conditional_quantity_report(account_id, leg.instrument_id, quantity, ts)?,
+            false,
+        ));
+    }
+
+    Ok(conflicted)
+}
+
+fn split_leg_from_instrument(instrument: &InstrumentAny) -> Option<SplitLeg> {
+    let InstrumentAny::BinaryOption(binary) = instrument else {
+        return None;
+    };
+    let info = binary.info.as_ref()?;
+    let version = info.get_str(MARKET_VERSION_KEY)?;
+    let asset_type = if version == MARKET_VERSION_V2 {
+        AssetType::ConditionalV2
+    } else {
+        AssetType::Conditional
+    };
+
+    Some(SplitLeg {
+        instrument_id: binary.id,
+        token_id: binary.raw_symbol.to_string(),
+        asset_type,
+    })
 }
 
 impl PolymarketReportClient {
@@ -1756,6 +2009,80 @@ impl ReportState {
         log::debug!("Generated {} position status reports", reports.len());
         Ok(reports)
     }
+
+    fn finish_split_position_status_reports(
+        &self,
+        collected: SplitCollectedPositionReports,
+        split: &SplitReconciliation,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let parsed = collected.total.and_then(|raw| {
+            match parse_balance_allowance(raw, get_pusd_currency()) {
+                Ok(balance) => Some(balance),
+                Err(e) => {
+                    log::warn!("Failed to parse split collateral balance: {e}");
+                    None
+                }
+            }
+        });
+
+        if let Some(account_balance) = parsed {
+            match split.apply_collateral_refresh(collected.ticket, account_balance.total, now) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    log::debug!("Skipping stale Polymarket split balance refresh");
+                }
+                Err(e) => {
+                    log::warn!("Failed to apply split collateral balance: {e}");
+                }
+            }
+        }
+
+        let command_id = collected.gate.command_id;
+        let revision = collected.gate.revision;
+        let mut covered_legs = collected.covered_legs;
+
+        let (mut reports, apply_context) = match collected.reports {
+            Ok(reports) => (reports, None),
+            Err(e) => {
+                log::warn!(
+                    "Failed to fetch positions from Data API for split reconciliation: {e}; using conditional balances"
+                );
+                (
+                    CollectedPositionReports {
+                        reports: Vec::new(),
+                        excluded: Vec::new(),
+                    },
+                    Some("failed to apply split conditional balances"),
+                )
+            }
+        };
+        let mut synthetic_blocked = AHashSet::new();
+        let result = match apply_split_report_state(
+            &mut reports,
+            self.core.account_id,
+            &collected.conditional,
+            &collected.legs,
+            now,
+        ) {
+            Ok(blocked) => {
+                synthetic_blocked = blocked;
+                self.finish_position_status_reports(reports)
+            }
+            Err(e) => Err(match apply_context {
+                Some(context) => e.context(context),
+                None => e,
+            }),
+        };
+
+        if result.is_ok() {
+            covered_legs.retain(|id| !synthetic_blocked.contains(id));
+        } else {
+            covered_legs.clear();
+        }
+        split.record_report(command_id, revision, &covered_legs, synthetic_blocked);
+        result
+    }
 }
 
 fn fill_report_gate(
@@ -1837,38 +2164,65 @@ pub(super) async fn fetch_and_emit_account_state(
     collateral_locks: &Mutex<CollateralLocks>,
     settlement: &SettlementRegistry,
 ) -> anyhow::Result<()> {
-    let mut ticket = collateral_locks.lock().begin_refresh(settlement);
-    let balance =
-        fetch_collateral_balance(http_client, signature_type, !ticket.confirmed.is_empty()).await?;
+    let (ticket, refresh_cache) = {
+        let mut locks = collateral_locks.lock();
+        let ticket = locks.begin_refresh(settlement);
+        let refresh_cache = !ticket.confirmed.is_empty() || locks.has_local_split_overlay();
+        (ticket, refresh_cache)
+    };
+    let balance = fetch_collateral_balance(http_client, signature_type, refresh_cache).await?;
 
     let pusd = get_pusd_currency();
     let account_balance =
         parse_balance_allowance(balance, pusd).context("failed to parse balance")?;
     let now = clock.get_time_ns();
 
-    let mut locks = collateral_locks.lock();
-    let confirmed = settlement.confirmed_fills();
-    ticket
-        .confirmed
-        .retain(|trade_id| confirmed.contains(trade_id));
-
-    let AppliedBalance::Fresh(account_balance) = locks
-        .apply_refresh(ticket, account_balance.total, now)
-        .context("failed to apply Polymarket balance reservations")?
+    let Some(account_balance) = apply_collateral_refresh(
+        collateral_locks,
+        settlement,
+        emitter,
+        ticket,
+        account_balance.total,
+        now,
+    )?
     else {
         log::debug!("Skipping stale Polymarket balance refresh");
         return Ok(());
     };
-
-    emitter.emit_account_state(vec![account_balance], vec![], true, now, None);
-    drop(confirmed);
-    drop(locks);
 
     log::debug!(
         "Account state updated: balance={} pUSD",
         account_balance.total
     );
     Ok(())
+}
+
+pub(super) fn apply_collateral_refresh(
+    collateral_locks: &Mutex<CollateralLocks>,
+    settlement: &SettlementRegistry,
+    emitter: &ExecutionEventEmitter,
+    mut ticket: RefreshTicket,
+    total: Money,
+    now: UnixNanos,
+) -> anyhow::Result<Option<AccountBalance>> {
+    let mut locks = collateral_locks.lock();
+    let confirmed = settlement.confirmed_fills();
+    ticket
+        .confirmed
+        .retain(|trade_id| confirmed.contains(trade_id));
+
+    match locks
+        .apply_refresh(ticket, total, now)
+        .context("failed to apply Polymarket balance reservations")?
+    {
+        AppliedBalance::Fresh(account_balance) => {
+            emitter.emit_account_state(vec![account_balance], vec![], true, now, None);
+            drop(confirmed);
+            drop(locks);
+            Ok(Some(account_balance))
+        }
+        AppliedBalance::Stale => Ok(None),
+    }
 }
 
 pub(super) async fn fetch_collateral_balance(
@@ -1899,6 +2253,7 @@ pub(super) async fn fetch_collateral_balance(
 mod tests {
     use std::{
         cell::RefCell,
+        net::SocketAddr,
         rc::Rc,
         sync::{
             Arc,
@@ -1921,18 +2276,21 @@ mod tests {
     };
     use nautilus_core::Params;
     use nautilus_model::{
-        enums::{AccountType, OmsType, TimeInForce},
+        enums::{AccountType, LiquiditySide, OmsType, OrderSide, TimeInForce},
         identifiers::{AccountId, ClientId, Symbol, TraderId},
         instruments::stubs::binary_option,
-        types::{AccountBalance, Money},
+        types::{AccountBalance, Money, Price},
     };
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
     use crate::{
-        common::{consts::MARKET_VERSION_KEY, credential::Credential},
+        common::{
+            consts::MARKET_VERSION_KEY, credential::Credential, enums::PolymarketTradeStatus,
+        },
         config::PolymarketExecutionClientConfig,
+        execution::settlement::{AdmittedLeg, AdmittedTrade},
     };
 
     #[rstest]
@@ -2169,6 +2527,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (report_test_client_at(addr, false), server)
+    }
+
+    fn report_test_client_at(addr: SocketAddr, split_enabled: bool) -> PolymarketExecutionClient {
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
@@ -2195,13 +2557,132 @@ mod tests {
             passphrase: Some("test-pass".into()),
             base_url_http: Some(format!("http://{addr}")),
             base_url_data_api: Some(format!("http://{addr}")),
+            split_reconciliation_enabled: split_enabled,
             ..Default::default()
         };
+        let config = if split_enabled {
+            PolymarketExecutionClientConfig {
+                signature_type: PolymarketSignatureType::Poly1271,
+                funder: Some("0x1111111111111111111111111111111111111111".into()),
+                ..config
+            }
+        } else {
+            config
+        };
 
-        (
-            PolymarketExecutionClient::new(core, config).unwrap(),
-            server,
-        )
+        PolymarketExecutionClient::new(core, config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn split_position_cycle_refreshes_collateral_before_releasing_confirmed_buy() {
+        let updates = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/balance-allowance/update",
+                get({
+                    let updates = Arc::clone(&updates);
+                    move || async move {
+                        updates.fetch_add(1, Ordering::AcqRel);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/balance-allowance",
+                get({
+                    let updates = Arc::clone(&updates);
+                    move || async move {
+                        let balance = if updates.load(Ordering::Acquire) == 0 {
+                            "100000000"
+                        } else {
+                            "92000000"
+                        };
+                        Json(json!({"balance": balance}))
+                    }
+                }),
+            )
+            .route(
+                "/v2/positions",
+                get(|| async {
+                    Json(json!({
+                        "data": [],
+                        "pagination": {
+                            "limit": 500,
+                            "offset": 0,
+                            "has_more": false,
+                            "next_cursor": null,
+                        },
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = report_test_client_at(listener.local_addr().unwrap(), true);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+
+        let now = client.clock.get_time_ns();
+        let trade_id = TradeId::from("CONFIRMED-BUY");
+        {
+            let mut locks = client.collateral_locks.lock();
+            let ticket = locks.begin_refresh(&client.settlement);
+            locks
+                .apply_refresh(ticket, Money::from("100 pUSD"), now)
+                .unwrap();
+            locks.note_buy_spend(trade_id, Money::from("8 pUSD"), now, false);
+        }
+
+        let reports = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(now)
+            .build()
+            .unwrap();
+        client
+            .generate_position_status_reports(&reports)
+            .await
+            .unwrap();
+        assert_eq!(updates.load(Ordering::Acquire), 0);
+        let ExecutionEvent::Account(state) = events.try_recv().unwrap() else {
+            panic!("expected an account state with the BUY spend locked");
+        };
+        assert_eq!(state.balances[0].locked, Money::from("8 pUSD"));
+
+        client.settlement.admit_rest_result(&AdmittedTrade {
+            venue_trade_id: "venue-confirmed-buy".to_string(),
+            status: PolymarketTradeStatus::Confirmed,
+            legs: vec![AdmittedLeg {
+                venue_order_id: VenueOrderId::from("V-CONFIRMED-BUY"),
+                trade_id,
+                instrument_id: binary_option().id,
+                order_side: OrderSide::Buy,
+                liquidity_side: LiquiditySide::Maker,
+                last_qty: Quantity::from("8"),
+                last_px: Price::from("1"),
+                commission: Money::from("0 pUSD"),
+                taker_fee_basis: None,
+                ts_event: now,
+            }],
+        });
+        let reports = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(now)
+            .build()
+            .unwrap();
+        client
+            .generate_position_status_reports(&reports)
+            .await
+            .unwrap();
+        let ExecutionEvent::Account(state) = events.try_recv().unwrap() else {
+            panic!("expected an account state after the confirmed BUY release");
+        };
+        assert_eq!(updates.load(Ordering::Acquire), 1);
+        assert_eq!(
+            state.balances,
+            vec![AccountBalance::new(
+                Money::from("92 pUSD"),
+                Money::from("0 pUSD"),
+                Money::from("92 pUSD"),
+            )],
+        );
+        server.abort();
     }
 
     #[tokio::test]
