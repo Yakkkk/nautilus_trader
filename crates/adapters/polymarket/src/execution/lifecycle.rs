@@ -39,6 +39,7 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
+    position::Position,
     types::{Money, Price, Quantity},
 };
 use nautilus_network::retry::RetryConfig;
@@ -52,6 +53,7 @@ use crate::{
     execution::{
         collateral::CollateralLocks,
         context::OrderContextRegistry,
+        position_reconciliation::CachedPositionSnapshot,
         reconciliation::{
             polymarket_instrument_ids_equivalent, venue_leg_filled_before_and_quantity,
             wallet_instrument_ids,
@@ -220,12 +222,29 @@ impl PolymarketExecutionClient {
         let clock = self.clock;
         let shared_token_instruments = self.shared_token_instruments.clone();
         let neg_risk_index = self.neg_risk_index.clone();
+        let position_reconciliation = self.position_reconciliation.clone();
         let handler = TypedHandler::from(move |event: &PositionEvent| {
-            if !matches!(event, PositionEvent::PositionClosed(_)) {
+            if event.instrument_id().venue != core.venue {
                 return;
             }
 
-            if event.instrument_id().venue != core.venue {
+            if let Some(reconciliation) = &position_reconciliation
+                && event.account_id() == core.account_id
+            {
+                let instrument_id = event.instrument_id();
+                let cache = core.cache();
+                let open_positions = cache.positions_open(
+                    Some(&core.venue),
+                    Some(&instrument_id),
+                    None,
+                    Some(&core.account_id),
+                    None,
+                );
+                let snapshot = cached_position_snapshot(open_positions.iter().map(|p| &**p));
+                reconciliation.set_cached_position(instrument_id, snapshot);
+            }
+
+            if !matches!(event, PositionEvent::PositionClosed(_)) {
                 return;
             }
 
@@ -990,10 +1009,10 @@ impl PolymarketExecutionClient {
             return;
         }
 
-        if let Some(split) = &self.split_reconciliation
-            && let Err(e) = split.activate()
+        if let Some(reconciliation) = &self.position_reconciliation
+            && let Err(e) = reconciliation.activate()
         {
-            log::error!("Cannot activate split reconciliation: {e}");
+            log::error!("Cannot activate position reconciliation: {e}");
         }
         self.stopping.store(false, Ordering::Release);
         let sender = get_exec_event_sender();
@@ -1021,8 +1040,8 @@ impl PolymarketExecutionClient {
         self.clear_position_event_subscription();
         self.clear_settlement_observers();
 
-        if let Some(split) = &self.split_reconciliation {
-            split.shutdown();
+        if let Some(reconciliation) = &self.position_reconciliation {
+            reconciliation.shutdown();
         }
 
         self.ws_client.begin_shutdown();
@@ -1049,11 +1068,42 @@ impl PolymarketExecutionClient {
         *self.instruments_pending.borrow_mut() = Some(Vec::new());
         self.collateral_locks.lock().clear_session();
 
-        if let Some(split) = &self.split_reconciliation {
-            split.clear();
+        if let Some(reconciliation) = &self.position_reconciliation {
+            reconciliation.clear();
         }
         self.ws_dispatch_state.lock().reset_session();
         self.settlement.clear();
+    }
+
+    pub(super) fn sync_position_reconciliation_cache(&self) {
+        let Some(reconciliation) = &self.position_reconciliation else {
+            return;
+        };
+
+        let cache = self.core.cache();
+        let open_positions = cache.positions_open(
+            Some(&self.core.venue),
+            None,
+            None,
+            Some(&self.core.account_id),
+            None,
+        );
+        let mut grouped: AHashMap<InstrumentId, Vec<&Position>> = AHashMap::new();
+
+        for position in &open_positions {
+            grouped
+                .entry(position.instrument_id)
+                .or_default()
+                .push(&**position);
+        }
+
+        let snapshots = grouped
+            .into_iter()
+            .filter_map(|(instrument_id, positions)| {
+                cached_position_snapshot(positions).map(|snapshot| (instrument_id, snapshot))
+            })
+            .collect();
+        reconciliation.sync_cached_positions(snapshots);
     }
 
     pub(super) async fn connect_client(&mut self) -> anyhow::Result<()> {
@@ -1109,6 +1159,7 @@ impl PolymarketExecutionClient {
         self.ensure_settlement_observers();
         self.load_instruments_from_cache();
         self.load_orders_from_cache();
+        self.sync_position_reconciliation_cache();
 
         // Reconciliation fails later if a required instrument is still missing
         let result = tokio::time::timeout(
@@ -1972,6 +2023,36 @@ fn sync_execution_lookup_for_instrument(
         // Instrument not in cache: token key cannot be derived, so drop only the neg-risk entry
         None => neg_risk_index.remove(&instrument_id),
     }
+}
+
+fn cached_position_snapshot<'a>(
+    positions: impl IntoIterator<Item = &'a Position>,
+) -> Option<CachedPositionSnapshot> {
+    let mut net_qty = rust_decimal::Decimal::ZERO;
+    let mut weighted_notional = rust_decimal::Decimal::ZERO;
+    let mut weighted_qty = rust_decimal::Decimal::ZERO;
+
+    for position in positions {
+        let signed_qty = position.signed_decimal_qty();
+        net_qty += signed_qty;
+        if signed_qty > rust_decimal::Decimal::ZERO
+            && position.avg_px_open > rust_decimal::Decimal::ZERO
+        {
+            weighted_notional += signed_qty * position.avg_px_open;
+            weighted_qty += signed_qty;
+        }
+    }
+
+    if net_qty <= rust_decimal::Decimal::ZERO {
+        return None;
+    }
+
+    let avg_px_open =
+        (weighted_qty > rust_decimal::Decimal::ZERO).then(|| weighted_notional / weighted_qty);
+    Some(CachedPositionSnapshot {
+        quantity: net_qty,
+        avg_px_open,
+    })
 }
 
 fn is_terminal_order_event(event: &OrderEventAny) -> bool {

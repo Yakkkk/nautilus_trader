@@ -21,9 +21,9 @@ pub mod parse;
 pub(crate) mod context;
 pub(crate) mod fill_tracker;
 pub(crate) mod pending;
+pub(crate) mod position_reconciliation;
 pub(crate) mod reconciliation;
 pub(crate) mod settlement;
-pub(crate) mod split_reconciliation;
 pub(crate) mod submitter;
 pub(crate) mod types;
 
@@ -124,7 +124,7 @@ pub struct PolymarketExecutionClient {
     pending_cancels: PendingCancelTracker,
     order_contexts: Arc<OrderContextRegistry>,
     collateral_locks: Arc<Mutex<collateral::CollateralLocks>>,
-    split_reconciliation: Option<Arc<split_reconciliation::SplitReconciliation>>,
+    position_reconciliation: Option<Arc<position_reconciliation::PositionReconciliation>>,
     fill_tracker: Arc<OrderFillTrackerMap>,
     settlement: Arc<SettlementRegistry>,
     ws_dispatch_state: Arc<Mutex<WsDispatchState>>,
@@ -161,7 +161,7 @@ impl PolymarketExecutionClient {
             secrets.funder.as_deref(),
         )?;
         let deposit_wallet = config
-            .split_reconciliation_enabled
+            .position_reconciliation_enabled
             .then(|| parse_address(&maker_address, "funder"))
             .transpose()?;
         let http_client = PolymarketClobHttpClient::new_with_proxy(
@@ -206,7 +206,7 @@ impl PolymarketExecutionClient {
 
         let settlement = Arc::new(SettlementRegistry::new(core.account_id));
         let collateral_locks = Arc::new(Mutex::new(collateral::CollateralLocks::new(
-            config.split_reconciliation_enabled,
+            config.position_reconciliation_enabled,
         )));
         let clock = get_atomic_clock_realtime();
         let pusd = get_pusd_currency();
@@ -217,11 +217,16 @@ impl PolymarketExecutionClient {
             AccountType::Cash,
             Some(pusd),
         );
-        let split_reconciliation = deposit_wallet
+        let shared_token_instruments = Arc::new(AtomicMap::new());
+        let position_reconciliation = deposit_wallet
             .map(|deposit_wallet| {
-                split_reconciliation::register(
+                position_reconciliation::register(
                     core.account_id,
                     deposit_wallet,
+                    Some(http_client.clone()),
+                    config.signature_type,
+                    Arc::clone(&shared_token_instruments),
+                    config.reconciliation_load_ids().map(Vec::from),
                     Arc::clone(&collateral_locks),
                     Arc::clone(&settlement),
                     emitter.clone(),
@@ -273,14 +278,14 @@ impl PolymarketExecutionClient {
             void_observer: None,
             decline_observer: None,
             instrument_subscription: None,
-            shared_token_instruments: Arc::new(AtomicMap::new()),
+            shared_token_instruments,
             neg_risk_index: Arc::new(AtomicMap::new()),
             instruments_pending: Rc::new(RefCell::new(Some(Vec::new()))),
             pending_submits: PendingSubmitTracker::default(),
             pending_cancels: PendingCancelTracker::default(),
             order_contexts: Arc::new(OrderContextRegistry::default()),
             collateral_locks,
-            split_reconciliation,
+            position_reconciliation,
             fill_tracker: Arc::new(OrderFillTrackerMap::new()),
             settlement,
             ws_dispatch_state: Arc::new(Mutex::new(WsDispatchState::default())),
@@ -421,11 +426,11 @@ impl ExecutionClient for PolymarketExecutionClient {
     }
 
     fn external_fills_may_open_positions(&self) -> bool {
-        self.split_reconciliation.is_some()
+        self.position_reconciliation.is_some()
     }
 
     fn defers_missing_opening_price(&self) -> bool {
-        self.split_reconciliation.is_some()
+        self.position_reconciliation.is_some()
     }
 
     fn position_reconciliation_is_current(
@@ -433,9 +438,9 @@ impl ExecutionClient for PolymarketExecutionClient {
         command_id: UUID4,
         key: (InstrumentId, AccountId),
     ) -> bool {
-        self.split_reconciliation
+        self.position_reconciliation
             .as_ref()
-            .is_none_or(|split| split.position_reconciliation_is_current(command_id, key))
+            .is_none_or(|state| state.position_reconciliation_is_current(command_id, key))
     }
 
     fn generate_account_state(

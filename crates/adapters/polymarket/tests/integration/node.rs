@@ -15,6 +15,7 @@
 
 //! Full-`LiveNode` smoke tests for the Polymarket execution adapter.
 
+mod convert_reconciliation;
 mod reconciliation_bench;
 mod split_reconciliation;
 

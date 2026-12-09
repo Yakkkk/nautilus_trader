@@ -50,6 +50,10 @@ use super::{
         parse_balance_allowance, recovered_terminal_order_status, sum_filled_quantity,
         weighted_average_price,
     },
+    position_reconciliation::{
+        PositionReconciliation, PositionReportGate, TrackedPositionLeg,
+        explicit_conditional_quantity_report, fetch_conditional_balances,
+    },
     reconciliation::{
         FillContext, FillReportScope, ResolvedBalanceScope, TargetOrderReportScope,
         apply_fill_time_filters, apply_logical_order_quantity, build_fill_reports_from_trades,
@@ -62,10 +66,6 @@ use super::{
     },
     responses::confirm_modify_replacement,
     settlement::{SettlementRegistry, registry::CollectedFillReports},
-    split_reconciliation::{
-        SplitLeg, SplitReconciliation, SplitReportGate, explicit_conditional_quantity_report,
-        fetch_conditional_balances,
-    },
 };
 use crate::{
     common::{
@@ -271,10 +271,13 @@ impl PolymarketExecutionClient {
             .settlement
             .ensure_resolved(instrument_id, "position status reports");
 
-        if let Some(split) = &self.split_reconciliation {
-            let split = Arc::clone(split);
-            let collection =
-                self.collect_split_position_reports(Arc::clone(&split), command, scope);
+        if let Some(reconciliation) = &self.position_reconciliation {
+            let reconciliation = Arc::clone(reconciliation);
+            let collection = self.collect_reconciled_position_reports(
+                Arc::clone(&reconciliation),
+                command,
+                scope,
+            );
 
             return ExecutionReportTask::new(
                 async move {
@@ -285,7 +288,7 @@ impl PolymarketExecutionClient {
                     state
                         .settlement
                         .ensure_resolved(instrument_id, "position status reports")?;
-                    state.finish_split_position_status_reports(collected, &split)
+                    state.finish_reconciled_position_status_reports(collected, &reconciliation)
                 },
             );
         }
@@ -957,17 +960,17 @@ impl PolymarketExecutionClient {
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        if let Some(split) = &self.split_reconciliation {
+        if let Some(reconciliation) = &self.position_reconciliation {
             let collected = self
-                .collect_split_position_reports(
-                    Arc::clone(split),
+                .collect_reconciled_position_reports(
+                    Arc::clone(reconciliation),
                     cmd.clone(),
                     self.resolved_balance_scope(),
                 )
                 .await;
             return self
                 .report_state()
-                .finish_split_position_status_reports(collected, split);
+                .finish_reconciled_position_status_reports(collected, reconciliation);
         }
 
         let collected = self
@@ -978,19 +981,20 @@ impl PolymarketExecutionClient {
             .finish_position_status_reports(collected)
     }
 
-    fn collect_split_position_reports(
+    fn collect_reconciled_position_reports(
         &self,
-        split: Arc<SplitReconciliation>,
+        reconciliation: Arc<PositionReconciliation>,
         command: GeneratePositionStatusReports,
         balance_scope: ResolvedBalanceScope,
-    ) -> impl std::future::Future<Output = SplitCollectedPositionReports> + Send + 'static {
-        collect_split_position_reports(
-            split,
+    ) -> impl std::future::Future<Output = ReconciledCollectedPositionReports> + Send + 'static
+    {
+        collect_reconciled_position_reports(
+            reconciliation,
             self.report_client(),
             command,
             balance_scope,
             self.config.signature_type,
-            self.cached_split_legs(),
+            self.cached_tracked_legs(),
         )
     }
 
@@ -1069,7 +1073,7 @@ impl PolymarketExecutionClient {
         ResolvedBalanceScope::from_cache(&self.core.cache(), self.core.venue, self.core.account_id)
     }
 
-    fn cached_split_legs(&self) -> Vec<SplitLeg> {
+    fn cached_tracked_legs(&self) -> Vec<TrackedPositionLeg> {
         let cache = self.core.cache();
         let mut legs = AHashMap::new();
 
@@ -1084,7 +1088,7 @@ impl PolymarketExecutionClient {
                 continue;
             };
 
-            if let Some(leg) = split_leg_from_instrument(instrument) {
+            if let Some(leg) = tracked_leg_from_instrument(instrument) {
                 legs.entry(leg.instrument_id).or_insert(leg);
             }
         }
@@ -1130,33 +1134,35 @@ struct CollectedPositionReports {
     excluded: Vec<(InstrumentId, bool)>,
 }
 
-struct SplitCollectedPositionReports {
-    gate: SplitReportGate,
+struct ReconciledCollectedPositionReports {
+    gate: PositionReportGate,
     reports: anyhow::Result<CollectedPositionReports>,
     ticket: RefreshTicket,
     total: Option<Decimal>,
     conditional: AHashMap<InstrumentId, Decimal>,
-    legs: Vec<SplitLeg>,
+    legs: Vec<TrackedPositionLeg>,
     covered_legs: AHashSet<InstrumentId>,
 }
 
-async fn collect_split_position_reports(
-    split: Arc<SplitReconciliation>,
+async fn collect_reconciled_position_reports(
+    reconciliation: Arc<PositionReconciliation>,
     client: PolymarketReportClient,
     command: GeneratePositionStatusReports,
     balance_scope: ResolvedBalanceScope,
     signature_type: PolymarketSignatureType,
-    cached_legs: Vec<SplitLeg>,
-) -> SplitCollectedPositionReports {
-    let gate = split.begin_report(command.command_id).await;
-    let (ticket, refresh_collateral) = split.begin_collateral_refresh();
+    cached_legs: Vec<TrackedPositionLeg>,
+) -> ReconciledCollectedPositionReports {
+    let gate = reconciliation.begin_report(command.command_id).await;
+    let (ticket, refresh_collateral) = reconciliation.begin_collateral_refresh();
     let total =
         match fetch_collateral_balance(&client.http_client, signature_type, refresh_collateral)
             .await
         {
             Ok(total) => Some(total),
             Err(e) => {
-                log::warn!("Failed to refresh Polymarket collateral for split reconciliation: {e}");
+                log::warn!(
+                    "Failed to refresh Polymarket collateral for position reconciliation: {e}"
+                );
                 None
             }
         };
@@ -1208,7 +1214,19 @@ async fn collect_split_position_reports(
     }
     let conditional = fetch_conditional_balances(&client.http_client, signature_type, &legs).await;
 
-    SplitCollectedPositionReports {
+    if reports.is_ok() {
+        for leg in &legs {
+            if !reported.contains(&leg.instrument_id)
+                && conditional
+                    .get(&leg.instrument_id)
+                    .is_some_and(Decimal::is_zero)
+            {
+                covered_legs.insert(leg.instrument_id);
+            }
+        }
+    }
+
+    ReconciledCollectedPositionReports {
         gate,
         reports,
         ticket,
@@ -1219,11 +1237,11 @@ async fn collect_split_position_reports(
     }
 }
 
-fn apply_split_report_state(
+fn apply_reconciled_report_state(
     collected: &mut CollectedPositionReports,
     account_id: AccountId,
     conditional: &AHashMap<InstrumentId, Decimal>,
-    legs: &[SplitLeg],
+    legs: &[TrackedPositionLeg],
     ts: UnixNanos,
 ) -> anyhow::Result<AHashSet<InstrumentId>> {
     let tolerance = crate::common::consts::POSITION_RECONCILIATION_TOLERANCE;
@@ -1283,7 +1301,7 @@ fn apply_split_report_state(
     Ok(conflicted)
 }
 
-fn split_leg_from_instrument(instrument: &InstrumentAny) -> Option<SplitLeg> {
+fn tracked_leg_from_instrument(instrument: &InstrumentAny) -> Option<TrackedPositionLeg> {
     let InstrumentAny::BinaryOption(binary) = instrument else {
         return None;
     };
@@ -1295,7 +1313,7 @@ fn split_leg_from_instrument(instrument: &InstrumentAny) -> Option<SplitLeg> {
         AssetType::Conditional
     };
 
-    Some(SplitLeg {
+    Some(TrackedPositionLeg {
         instrument_id: binary.id,
         token_id: binary.raw_symbol.to_string(),
         asset_type,
@@ -2010,30 +2028,36 @@ impl ReportState {
         Ok(reports)
     }
 
-    fn finish_split_position_status_reports(
+    fn finish_reconciled_position_status_reports(
         &self,
-        collected: SplitCollectedPositionReports,
-        split: &SplitReconciliation,
+        collected: ReconciledCollectedPositionReports,
+        reconciliation: &PositionReconciliation,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let now = get_atomic_clock_realtime().get_time_ns();
         let parsed = collected.total.and_then(|raw| {
             match parse_balance_allowance(raw, get_pusd_currency()) {
                 Ok(balance) => Some(balance),
                 Err(e) => {
-                    log::warn!("Failed to parse split collateral balance: {e}");
+                    log::warn!("Failed to parse reconciled collateral balance: {e}");
                     None
                 }
             }
         });
 
         if let Some(account_balance) = parsed {
-            match split.apply_collateral_refresh(collected.ticket, account_balance.total, now) {
+            match reconciliation.apply_collateral_refresh(
+                collected.ticket,
+                account_balance.total,
+                now,
+            ) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    log::debug!("Skipping stale Polymarket split balance refresh");
+                    log::debug!(
+                        "Skipping stale Polymarket position reconciliation balance refresh"
+                    );
                 }
                 Err(e) => {
-                    log::warn!("Failed to apply split collateral balance: {e}");
+                    log::warn!("Failed to apply reconciled collateral balance: {e}");
                 }
             }
         }
@@ -2046,19 +2070,19 @@ impl ReportState {
             Ok(reports) => (reports, None),
             Err(e) => {
                 log::warn!(
-                    "Failed to fetch positions from Data API for split reconciliation: {e}; using conditional balances"
+                    "Failed to fetch positions from Data API for position reconciliation: {e}; using conditional balances"
                 );
                 (
                     CollectedPositionReports {
                         reports: Vec::new(),
                         excluded: Vec::new(),
                     },
-                    Some("failed to apply split conditional balances"),
+                    Some("failed to apply reconciled conditional balances"),
                 )
             }
         };
         let mut synthetic_blocked = AHashSet::new();
-        let result = match apply_split_report_state(
+        let result = match apply_reconciled_report_state(
             &mut reports,
             self.core.account_id,
             &collected.conditional,
@@ -2080,7 +2104,7 @@ impl ReportState {
         } else {
             covered_legs.clear();
         }
-        split.record_report(command_id, revision, &covered_legs, synthetic_blocked);
+        reconciliation.record_report(command_id, revision, &covered_legs, synthetic_blocked);
         result
     }
 }
@@ -2167,7 +2191,7 @@ pub(super) async fn fetch_and_emit_account_state(
     let (ticket, refresh_cache) = {
         let mut locks = collateral_locks.lock();
         let ticket = locks.begin_refresh(settlement);
-        let refresh_cache = !ticket.confirmed.is_empty() || locks.has_local_split_overlay();
+        let refresh_cache = !ticket.confirmed.is_empty() || locks.has_local_position_overlay();
         (ticket, refresh_cache)
     };
     let balance = fetch_collateral_balance(http_client, signature_type, refresh_cache).await?;
@@ -2530,7 +2554,10 @@ mod tests {
         (report_test_client_at(addr, false), server)
     }
 
-    fn report_test_client_at(addr: SocketAddr, split_enabled: bool) -> PolymarketExecutionClient {
+    fn report_test_client_at(
+        addr: SocketAddr,
+        reconciliation_enabled: bool,
+    ) -> PolymarketExecutionClient {
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
@@ -2557,10 +2584,10 @@ mod tests {
             passphrase: Some("test-pass".into()),
             base_url_http: Some(format!("http://{addr}")),
             base_url_data_api: Some(format!("http://{addr}")),
-            split_reconciliation_enabled: split_enabled,
+            position_reconciliation_enabled: reconciliation_enabled,
             ..Default::default()
         };
-        let config = if split_enabled {
+        let config = if reconciliation_enabled {
             PolymarketExecutionClientConfig {
                 signature_type: PolymarketSignatureType::Poly1271,
                 funder: Some("0x1111111111111111111111111111111111111111".into()),

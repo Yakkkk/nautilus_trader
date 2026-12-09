@@ -108,7 +108,7 @@ async fn run_split_persistence_restart(backend: &str, persisted: Persisted) {
         if persisted == Persisted::BeforeSplit {
             let client = relayer
                 .client
-                .bind_split_reconciliation(account_id)
+                .bind_position_reconciliation(account_id)
                 .unwrap();
             poll_gate.enable();
             let transaction = client

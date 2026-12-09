@@ -13,7 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! In-process split submission tracking and cache-reconciliation handoff.
+//! In-process Deposit Wallet position operation tracking and cache-reconciliation handoff.
+
+mod effects;
+mod neg_risk;
+
+#[cfg(test)]
+mod tests;
 
 use std::{
     sync::{Arc, LazyLock, Weak},
@@ -22,17 +28,15 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::Address;
+use anyhow::Context;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
-use nautilus_common::signal::Signal;
-use nautilus_core::{
-    UUID4, UnixNanos, string::conversions::title_case, time::get_atomic_clock_realtime,
-};
+use nautilus_core::{UUID4, UnixNanos, collections::AtomicMap};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    data::{CustomData, DataType},
     enums::PositionSide,
     identifiers::{AccountId, InstrumentId},
+    instruments::InstrumentAny,
     reports::PositionStatusReport,
     types::{AccountBalance, Money, Quantity},
 };
@@ -40,9 +44,15 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
+pub(crate) use self::neg_risk::ConvertGroup;
+use self::{
+    effects::{EffectOutcome, OperationEffect, SignalPayload},
+    neg_risk::discover_convert_minted_legs,
+};
 use super::{
-    collateral::{CollateralLocks, RefreshTicket},
-    reports::{apply_collateral_refresh, get_pusd_currency},
+    collateral::{AppliedBalance, CollateralLocks, RefreshTicket},
+    reconciliation::instrument_in_report_scope,
+    reports::apply_collateral_refresh,
     settlement::SettlementRegistry,
 };
 use crate::{
@@ -54,55 +64,79 @@ use crate::{
     },
 };
 
-const SIGNAL_NAME: &str = "polymarket_split_complete";
-const CONDITIONAL_SCALE: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
-
 const FAST_PATH_MAX_ATTEMPTS: usize = 20;
 const FAST_PATH_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const STATUS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const STATUS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RECORDED_COMMANDS: usize = 64;
+const CONDITIONAL_SCALE: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
 
-type SplitRegistry = AHashMap<(Address, AccountId), Weak<SplitReconciliation>>;
+type PositionReconciliationRegistry = AHashMap<(Address, AccountId), Weak<PositionReconciliation>>;
 
-static SPLIT_RECONCILIATIONS: LazyLock<Mutex<SplitRegistry>> =
+static POSITION_RECONCILIATIONS: LazyLock<Mutex<PositionReconciliationRegistry>> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
 
-/// Coordinates split submissions with the execution client's periodic reconciliation.
+/// Cached open position quantity and weighted average open price for an instrument.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedPositionSnapshot {
+    pub(crate) quantity: Decimal,
+    pub(crate) avg_px_open: Option<Decimal>,
+}
+
+/// Coordinates Deposit Wallet position operations with the execution client's periodic reconciliation.
 #[derive(Debug)]
-pub(crate) struct SplitReconciliation {
+pub(crate) struct PositionReconciliation {
     account_id: AccountId,
     deposit_wallet: Address,
-    inner: Mutex<SplitInner>,
+    inner: Mutex<ReconciliationInner>,
     relayer: Mutex<Option<PolymarketRelayerHttpClient>>,
+    http_client: Option<PolymarketClobHttpClient>,
+    signature_type: PolymarketSignatureType,
+    token_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    load_ids: Option<Vec<InstrumentId>>,
+    cached_positions: Mutex<AHashMap<InstrumentId, CachedPositionSnapshot>>,
     collateral_locks: Arc<Mutex<CollateralLocks>>,
     settlement: Arc<SettlementRegistry>,
     emitter: ExecutionEventEmitter,
 }
 
 #[derive(Debug, Default)]
-struct SplitInner {
+struct ReconciliationInner {
     next_id: u64,
     revision: u64,
     generation: u64,
     active: bool,
-    operations: AHashMap<u64, SplitOperation>,
+    operations: AHashMap<u64, TrackedOperation>,
     leg_revisions: AHashMap<InstrumentId, u64>,
     completed_transactions: AHashSet<String>,
     commands: IndexMap<UUID4, CommandState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LegRole {
+    Mint,
+    Burn,
+}
+
 #[derive(Clone, Debug)]
-struct SplitOperation {
-    condition_id: String,
-    legs: Vec<SplitLeg>,
+pub(super) struct TrackedLeg {
+    pub(super) leg: TrackedPositionLeg,
+    pub(super) role: LegRole,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedOperation {
+    legs: Vec<TrackedLeg>,
+    revision_legs: Vec<InstrumentId>,
     amount: Decimal,
+    effect: OperationEffect,
     transaction_id: Option<String>,
-    phase: SplitPhase,
+    phase: OperationPhase,
+    completed_revision: Option<u64>,
     last_polled_command: Option<UUID4>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplitPhase {
+pub(super) enum OperationPhase {
     FastPath,
     Periodic,
     Confirmed,
@@ -110,8 +144,8 @@ enum SplitPhase {
     Completed,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SplitLeg {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedPositionLeg {
     pub(crate) instrument_id: InstrumentId,
     pub(crate) token_id: String,
     pub(crate) asset_type: AssetType,
@@ -120,16 +154,30 @@ pub(crate) struct SplitLeg {
 #[derive(Debug)]
 pub(crate) struct SplitRequest {
     pub(crate) condition_id: String,
-    pub(crate) legs: Vec<SplitLeg>,
+    pub(crate) legs: Vec<TrackedPositionLeg>,
     pub(crate) amount: Decimal,
 }
 
-/// Snapshot of the split state when a position report collection starts.
+#[derive(Debug)]
+pub(crate) struct ConvertRequest {
+    pub(crate) group: ConvertGroup,
+    pub(crate) burned_legs: Vec<TrackedPositionLeg>,
+    pub(crate) amount: Decimal,
+    pub(crate) pusd_credit: Decimal,
+}
+
+#[derive(Debug)]
+pub(crate) enum PositionOperationRequest {
+    Split(SplitRequest),
+    Convert(ConvertRequest),
+}
+
+/// Snapshot of tracked position reconciliation state when a position report collection starts.
 #[derive(Clone, Debug)]
-pub(super) struct SplitReportGate {
+pub(super) struct PositionReportGate {
     pub(super) command_id: UUID4,
     pub(super) revision: u64,
-    pub(super) legs: Vec<SplitLeg>,
+    pub(super) legs: Vec<TrackedPositionLeg>,
 }
 
 /// Per-command reconciliation provenance used for fallback and completion validation.
@@ -139,26 +187,36 @@ struct CommandState {
     synthetic_blocked: AHashSet<InstrumentId>,
 }
 
-/// Registers a split-enabled execution client's wallet reconciliation context.
+/// Registers a position-reconciliation-enabled execution client's wallet reconciliation context.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn register(
     account_id: AccountId,
     deposit_wallet: Address,
+    http_client: Option<PolymarketClobHttpClient>,
+    signature_type: PolymarketSignatureType,
+    token_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    load_ids: Option<Vec<InstrumentId>>,
     collateral_locks: Arc<Mutex<CollateralLocks>>,
     settlement: Arc<SettlementRegistry>,
     emitter: ExecutionEventEmitter,
-) -> anyhow::Result<Arc<SplitReconciliation>> {
+) -> anyhow::Result<Arc<PositionReconciliation>> {
     let key = (deposit_wallet, account_id);
-    let mut registry = SPLIT_RECONCILIATIONS.lock();
+    let mut registry = POSITION_RECONCILIATIONS.lock();
     ensure_registry_slot(&mut registry, account_id, deposit_wallet)?;
 
-    let state = Arc::new(SplitReconciliation {
+    let state = Arc::new(PositionReconciliation {
         account_id,
         deposit_wallet,
-        inner: Mutex::new(SplitInner {
+        inner: Mutex::new(ReconciliationInner {
             active: true,
-            ..SplitInner::default()
+            ..ReconciliationInner::default()
         }),
         relayer: Mutex::new(None),
+        http_client,
+        signature_type,
+        token_instruments,
+        load_ids,
+        cached_positions: Mutex::new(AHashMap::new()),
         collateral_locks,
         settlement,
         emitter,
@@ -168,7 +226,7 @@ pub(super) fn register(
 }
 
 fn ensure_registry_slot(
-    registry: &mut SplitRegistry,
+    registry: &mut PositionReconciliationRegistry,
     account_id: AccountId,
     deposit_wallet: Address,
 ) -> anyhow::Result<()> {
@@ -178,7 +236,7 @@ fn ensure_registry_slot(
         .is_some_and(|weak| weak.strong_count() > 0)
     {
         anyhow::bail!(
-            "split reconciliation is already active for account {account_id} and Deposit Wallet {deposit_wallet:#x}"
+            "position reconciliation is already active for account {account_id} and Deposit Wallet {deposit_wallet:#x}"
         );
     }
     Ok(())
@@ -188,24 +246,24 @@ fn ensure_registry_slot(
 pub(crate) fn bind(
     deposit_wallet: Address,
     account_id: AccountId,
-) -> anyhow::Result<Arc<SplitReconciliation>> {
-    let state = SPLIT_RECONCILIATIONS
+) -> anyhow::Result<Arc<PositionReconciliation>> {
+    let state = POSITION_RECONCILIATIONS
         .lock()
         .get(&(deposit_wallet, account_id))
         .and_then(Weak::upgrade)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "split reconciliation is not active for account {account_id} and Deposit Wallet {deposit_wallet:#x}"
+                "position reconciliation is not active for account {account_id} and Deposit Wallet {deposit_wallet:#x}"
             )
         })?;
     anyhow::ensure!(
         state.inner.lock().active,
-        "split reconciliation for account {account_id} and Deposit Wallet {deposit_wallet:#x} is stopped"
+        "position reconciliation for account {account_id} and Deposit Wallet {deposit_wallet:#x} is stopped"
     );
     Ok(state)
 }
 
-impl SplitReconciliation {
+impl PositionReconciliation {
     pub(crate) fn set_relayer(&self, relayer: PolymarketRelayerHttpClient) {
         *self.relayer.lock() = Some(relayer);
     }
@@ -213,6 +271,31 @@ impl SplitReconciliation {
     pub(super) fn clear(&self) {
         let mut inner = self.inner.lock();
         clear_inner(&mut inner);
+        self.cached_positions.lock().clear();
+    }
+
+    pub(super) fn set_cached_position(
+        &self,
+        instrument_id: InstrumentId,
+        snapshot: Option<CachedPositionSnapshot>,
+    ) {
+        let mut cached = self.cached_positions.lock();
+
+        match snapshot {
+            Some(snapshot) if snapshot.quantity > Decimal::ZERO => {
+                cached.insert(instrument_id, snapshot);
+            }
+            _ => {
+                cached.remove(&instrument_id);
+            }
+        }
+    }
+
+    pub(super) fn sync_cached_positions(
+        &self,
+        positions: AHashMap<InstrumentId, CachedPositionSnapshot>,
+    ) {
+        *self.cached_positions.lock() = positions;
     }
 
     /// Revokes the registry entry so a replacement client can register during shutdown.
@@ -224,10 +307,11 @@ impl SplitReconciliation {
             let mut inner = self.inner.lock();
             inner.active = false;
             clear_inner(&mut inner);
+            self.cached_positions.lock().clear();
         }
 
         let key = (self.deposit_wallet, self.account_id);
-        let mut registry = SPLIT_RECONCILIATIONS.lock();
+        let mut registry = POSITION_RECONCILIATIONS.lock();
         if registry
             .get(&key)
             .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
@@ -243,7 +327,7 @@ impl SplitReconciliation {
         }
 
         let key = (self.deposit_wallet, self.account_id);
-        let mut registry = SPLIT_RECONCILIATIONS.lock();
+        let mut registry = POSITION_RECONCILIATIONS.lock();
         ensure_registry_slot(&mut registry, self.account_id, self.deposit_wallet)?;
         inner.active = true;
         registry.insert(key, Arc::downgrade(self));
@@ -273,37 +357,148 @@ impl SplitReconciliation {
         )
     }
 
+    pub(super) fn try_apply_collateral_refresh(
+        &self,
+        mut ticket: RefreshTicket,
+        total: Money,
+        now: UnixNanos,
+    ) -> anyhow::Result<Option<AccountBalance>> {
+        let mut locks = self.collateral_locks.lock();
+        let confirmed = self.settlement.confirmed_fills();
+        ticket
+            .confirmed
+            .retain(|trade_id| confirmed.contains(trade_id));
+
+        match locks
+            .apply_refresh(ticket, total, now)
+            .context("failed to apply Polymarket balance reservations")?
+        {
+            AppliedBalance::Fresh(account_balance) => {
+                self.emitter.try_emit_account_state(
+                    vec![account_balance],
+                    vec![],
+                    true,
+                    now,
+                    None,
+                )?;
+                drop(confirmed);
+                drop(locks);
+                Ok(Some(account_balance))
+            }
+            AppliedBalance::Stale => Ok(None),
+        }
+    }
+
     pub(crate) fn begin_operation(
         self: &Arc<Self>,
-        request: SplitRequest,
-    ) -> anyhow::Result<SplitOperationGuard> {
-        let SplitRequest {
-            condition_id,
-            legs,
-            amount,
-        } = request;
+        request: PositionOperationRequest,
+    ) -> anyhow::Result<PositionOperationGuard> {
+        let load_ids = self.load_ids.as_deref();
+        let (tracked_legs, revision_legs, amount, effect) = match request {
+            PositionOperationRequest::Split(SplitRequest {
+                condition_id,
+                legs,
+                amount,
+            }) => {
+                let mut revision_legs = Vec::with_capacity(legs.len());
+                let mut seen_revisions = AHashSet::with_capacity(legs.len());
+                let mut tracked_legs = Vec::with_capacity(legs.len());
+
+                for leg in &legs {
+                    if seen_revisions.insert(leg.instrument_id) {
+                        revision_legs.push(leg.instrument_id);
+                    }
+
+                    if instrument_in_report_scope(leg.instrument_id, None, load_ids) {
+                        tracked_legs.push(TrackedLeg {
+                            leg: leg.clone(),
+                            role: LegRole::Mint,
+                        });
+                    }
+                }
+
+                let effect = OperationEffect {
+                    pusd_delta: -amount,
+                    signal: SignalPayload::split(self.account_id, condition_id, legs, amount),
+                };
+                (tracked_legs, revision_legs, amount, effect)
+            }
+            PositionOperationRequest::Convert(ConvertRequest {
+                group,
+                burned_legs,
+                amount,
+                pusd_credit,
+            }) => {
+                let group_id = group.group_id();
+                let minted_legs =
+                    discover_convert_minted_legs(&self.token_instruments, load_ids, &group);
+                let mut tracked_legs = Vec::with_capacity(burned_legs.len() + minted_legs.len());
+                let mut revision_legs = Vec::with_capacity(burned_legs.len() + minted_legs.len());
+                let mut seen_revisions =
+                    AHashSet::with_capacity(burned_legs.len() + minted_legs.len());
+
+                for leg in &burned_legs {
+                    if seen_revisions.insert(leg.instrument_id) {
+                        revision_legs.push(leg.instrument_id);
+                    }
+
+                    if instrument_in_report_scope(leg.instrument_id, None, load_ids) {
+                        tracked_legs.push(TrackedLeg {
+                            leg: leg.clone(),
+                            role: LegRole::Burn,
+                        });
+                    }
+                }
+
+                for leg in &minted_legs {
+                    if seen_revisions.insert(leg.instrument_id) {
+                        revision_legs.push(leg.instrument_id);
+                    }
+                    tracked_legs.push(TrackedLeg {
+                        leg: leg.clone(),
+                        role: LegRole::Mint,
+                    });
+                }
+
+                let effect = OperationEffect {
+                    pusd_delta: pusd_credit,
+                    signal: SignalPayload::convert(
+                        self.account_id,
+                        group_id,
+                        burned_legs,
+                        minted_legs,
+                        amount,
+                        pusd_credit,
+                    ),
+                };
+                (tracked_legs, revision_legs, amount, effect)
+            }
+        };
+
         let mut inner = self.inner.lock();
         anyhow::ensure!(
             inner.active,
-            "split reconciliation is stopped for account {}",
+            "position reconciliation is stopped for account {}",
             self.account_id
         );
         inner.next_id = inner.next_id.saturating_add(1);
         let operation_id = inner.next_id;
-        bump_leg_revisions(&mut inner, legs.iter().map(|leg| leg.instrument_id));
+        bump_leg_revisions(&mut inner, revision_legs.iter().copied());
         inner.operations.insert(
             operation_id,
-            SplitOperation {
-                condition_id,
-                legs,
+            TrackedOperation {
+                legs: tracked_legs,
+                revision_legs,
                 amount,
+                effect,
                 transaction_id: None,
-                phase: SplitPhase::FastPath,
+                phase: OperationPhase::FastPath,
+                completed_revision: None,
                 last_polled_command: None,
             },
         );
 
-        Ok(SplitOperationGuard {
+        Ok(PositionOperationGuard {
             state: Arc::clone(self),
             operation_id,
             armed: true,
@@ -314,8 +509,8 @@ impl SplitReconciliation {
     ///
     /// Every transaction ID and command ID pair is queried at most once. Confirmed operations are
     /// never queried again; a local application that could not be completed is retried here.
-    pub(super) async fn begin_report(&self, command_id: UUID4) -> SplitReportGate {
-        self.retry_confirmed_operations();
+    pub(super) async fn begin_report(&self, command_id: UUID4) -> PositionReportGate {
+        self.retry_confirmed_operations().await;
 
         let targets = {
             let mut inner = self.inner.lock();
@@ -327,9 +522,8 @@ impl SplitReconciliation {
                     continue;
                 };
 
-                match operation.phase {
-                    SplitPhase::Periodic => {}
-                    _ => continue,
+                if operation.phase != OperationPhase::Periodic {
+                    continue;
                 }
 
                 if operation.last_polled_command == Some(command_id) {
@@ -369,7 +563,7 @@ impl SplitReconciliation {
                 match result {
                     Ok(Ok(transaction)) => match transaction.state {
                         RelayerTransactionState::Confirmed => {
-                            self.confirm_transaction(&transaction_id);
+                            self.confirm_transaction(&transaction_id).await;
                         }
                         RelayerTransactionState::Failed | RelayerTransactionState::Invalid => {
                             self.fail_transaction(&transaction_id);
@@ -378,18 +572,18 @@ impl SplitReconciliation {
                     },
                     Ok(Err(e)) if !e.is_retryable() => {
                         log::warn!(
-                            "Split transaction {transaction_id} status query failed with non-retryable error: {e}"
+                            "Position transaction {transaction_id} status query failed with non-retryable error: {e}"
                         );
                         self.fail_transaction(&transaction_id);
                     }
                     Ok(Err(e)) => {
                         log::debug!(
-                            "Split transaction {transaction_id} status query failed: {e}; deferring"
+                            "Position transaction {transaction_id} status query failed: {e}; deferring"
                         );
                     }
                     Err(_) => {
                         log::debug!(
-                            "Split transaction {transaction_id} status query timed out; deferring"
+                            "Position transaction {transaction_id} status query timed out; deferring"
                         );
                     }
                 }
@@ -400,14 +594,16 @@ impl SplitReconciliation {
         let legs = inner
             .operations
             .values()
+            .filter(|operation| operation.phase == OperationPhase::Completed)
             .flat_map(|operation| operation.legs.iter())
-            .fold(IndexMap::new(), |mut legs, leg| {
-                legs.entry(leg.instrument_id).or_insert_with(|| leg.clone());
+            .fold(IndexMap::new(), |mut legs, tracked| {
+                legs.entry(tracked.leg.instrument_id)
+                    .or_insert_with(|| tracked.leg.clone());
                 legs
             })
             .into_values()
             .collect();
-        SplitReportGate {
+        PositionReportGate {
             command_id,
             revision: inner.revision,
             legs,
@@ -423,14 +619,18 @@ impl SplitReconciliation {
     ) {
         let mut inner = self.inner.lock();
         for operation in inner.operations.values_mut() {
-            if operation.phase == SplitPhase::Completed {
+            if operation.phase == OperationPhase::Completed
+                && operation
+                    .completed_revision
+                    .is_some_and(|completed_rev| revision >= completed_rev)
+            {
                 operation
                     .legs
-                    .retain(|leg| !covered_legs.contains(&leg.instrument_id));
+                    .retain(|tracked| !covered_legs.contains(&tracked.leg.instrument_id));
             }
         }
         inner.operations.retain(|_, operation| {
-            operation.phase != SplitPhase::Completed || !operation.legs.is_empty()
+            operation.phase != OperationPhase::Completed || !operation.legs.is_empty()
         });
 
         if inner.commands.len() >= MAX_RECORDED_COMMANDS {
@@ -457,6 +657,13 @@ impl SplitReconciliation {
         }
 
         let inner = self.inner.lock();
+        if inner.operations.values().any(|operation| {
+            operation.phase != OperationPhase::Completed
+                && operation.revision_legs.contains(&instrument_id)
+        }) {
+            return false;
+        }
+
         let Some(command) = inner.commands.get(&command_id) else {
             return false;
         };
@@ -468,7 +675,7 @@ impl SplitReconciliation {
                 .is_none_or(|revision| *revision <= command.revision)
     }
 
-    fn confirm_operation(&self, operation_id: u64, transaction_id: &str) {
+    async fn confirm_operation(&self, operation_id: u64, transaction_id: &str) {
         let target_id = {
             let mut inner = self.inner.lock();
 
@@ -499,7 +706,9 @@ impl SplitReconciliation {
             let target_handled = inner.operations.get(&target_id).is_some_and(|operation| {
                 matches!(
                     operation.phase,
-                    SplitPhase::Confirmed | SplitPhase::Applying | SplitPhase::Completed
+                    OperationPhase::Confirmed
+                        | OperationPhase::Applying
+                        | OperationPhase::Completed
                 )
             });
 
@@ -514,13 +723,9 @@ impl SplitReconciliation {
                 let Some(target) = inner.operations.get_mut(&target_id) else {
                     return;
                 };
-                target.phase = SplitPhase::Confirmed;
+                target.phase = OperationPhase::Confirmed;
                 target.transaction_id = Some(transaction_id.to_string());
-                target
-                    .legs
-                    .iter()
-                    .map(|leg| leg.instrument_id)
-                    .collect::<Vec<_>>()
+                target.revision_legs.clone()
             };
             bump_leg_revisions(&mut inner, leg_ids);
 
@@ -531,99 +736,94 @@ impl SplitReconciliation {
             target_id
         };
 
-        self.apply_confirmed_operation(target_id);
+        self.apply_confirmed_operation(target_id).await;
     }
 
-    fn retry_confirmed_operations(&self) {
+    async fn retry_confirmed_operations(&self) {
         let pending = {
             let inner = self.inner.lock();
             inner
                 .operations
                 .iter()
                 .filter_map(|(operation_id, operation)| {
-                    (operation.phase == SplitPhase::Confirmed).then_some(*operation_id)
+                    (operation.phase == OperationPhase::Confirmed).then_some(*operation_id)
                 })
                 .collect::<Vec<_>>()
         };
 
         for operation_id in pending {
-            self.apply_confirmed_operation(operation_id);
+            self.apply_confirmed_operation(operation_id).await;
         }
     }
 
-    fn apply_confirmed_operation(&self, operation_id: u64) {
-        let (transaction_id, condition_id, legs, amount) = {
+    async fn apply_confirmed_operation(&self, operation_id: u64) {
+        let (generation, transaction_id, tracked_legs, amount, effect) = {
             let mut inner = self.inner.lock();
+            let generation = inner.generation;
             let Some(operation) = inner.operations.get_mut(&operation_id) else {
                 return;
             };
 
-            if operation.phase != SplitPhase::Confirmed {
+            if operation.phase != OperationPhase::Confirmed {
                 return;
             }
             let Some(transaction_id) = operation.transaction_id.clone() else {
                 return;
             };
-            operation.phase = SplitPhase::Applying;
+            operation.phase = OperationPhase::Applying;
             (
+                generation,
                 transaction_id,
-                operation.condition_id.clone(),
                 operation.legs.clone(),
                 operation.amount,
+                operation.effect.clone(),
             )
         };
 
-        if let Err(e) = self.apply_confirmed_split(&transaction_id, &condition_id, &legs, amount) {
-            log::error!(
-                "Split transaction {transaction_id} confirmed but its local collateral projection could not be applied: {e}; retrying on the next position report"
-            );
-            let mut inner = self.inner.lock();
-            if let Some(operation) = inner.operations.get_mut(&operation_id)
-                && operation.phase == SplitPhase::Applying
-            {
-                operation.phase = SplitPhase::Confirmed;
+        let result = self
+            .execute_effect(generation, &transaction_id, &tracked_legs, amount, &effect)
+            .await;
+
+        match result {
+            Ok(EffectOutcome::Applied) => {
+                let mut inner = self.inner.lock();
+                if inner.generation != generation {
+                    return;
+                }
+
+                let revision_legs = inner
+                    .operations
+                    .get(&operation_id)
+                    .map(|operation| operation.revision_legs.clone());
+
+                if let Some(revision_legs) = revision_legs {
+                    bump_leg_revisions(&mut inner, revision_legs);
+                }
+
+                let completed_revision = inner.revision;
+                if let Some(operation) = inner.operations.get_mut(&operation_id) {
+                    operation.phase = OperationPhase::Completed;
+                    operation.completed_revision = Some(completed_revision);
+                }
+                inner.completed_transactions.insert(transaction_id);
             }
-            return;
+            Ok(EffectOutcome::StaleGeneration) => {}
+            Err(e) => {
+                log::error!(
+                    "Position transaction {transaction_id} confirmed but pre-signal application failed: {e}; retrying on the next position report"
+                );
+                let mut inner = self.inner.lock();
+                if inner.generation == generation
+                    && let Some(operation) = inner.operations.get_mut(&operation_id)
+                    && operation.phase == OperationPhase::Applying
+                {
+                    operation.phase = OperationPhase::Confirmed;
+                }
+            }
         }
-
-        let mut inner = self.inner.lock();
-        if let Some(operation) = inner.operations.get_mut(&operation_id) {
-            operation.phase = SplitPhase::Completed;
-        }
-        inner.completed_transactions.insert(transaction_id);
     }
 
-    fn apply_confirmed_split(
-        &self,
-        transaction_id: &str,
-        condition_id: &str,
-        legs: &[SplitLeg],
-        amount: Decimal,
-    ) -> anyhow::Result<()> {
-        let currency = get_pusd_currency();
-        let amount_money = Money::from_decimal(amount, currency)?;
-        let now = get_atomic_clock_realtime().get_time_ns();
-        let value =
-            split_complete_payload(self.account_id, condition_id, transaction_id, legs, amount);
-
-        let mut locks = self.collateral_locks.lock();
-        locks
-            .apply_split_debit(amount_money, |balance| {
-                self.emitter
-                    .try_emit_account_state(vec![*balance], vec![], true, now, None)?;
-                let signal = Signal::new(Ustr::from(SIGNAL_NAME), value, now, now);
-                let data_type =
-                    DataType::new(&format!("Signal{}", title_case(SIGNAL_NAME)), None, None);
-                self.emitter
-                    .try_send_custom_data(CustomData::new(Arc::new(signal), data_type))
-            })?
-            .ok_or_else(|| {
-                anyhow::anyhow!("remote collateral total is not available for the split projection")
-            })?;
-        Ok(())
-    }
-
-    fn confirm_transaction(&self, transaction_id: &str) {
+    async fn confirm_transaction(&self, transaction_id: &str) {
         let operation_ids = {
             let inner = self.inner.lock();
             inner
@@ -637,7 +837,7 @@ impl SplitReconciliation {
         };
 
         for operation_id in operation_ids {
-            self.confirm_operation(operation_id, transaction_id);
+            self.confirm_operation(operation_id, transaction_id).await;
         }
     }
 
@@ -648,7 +848,10 @@ impl SplitReconciliation {
             .iter()
             .filter(|(_, operation)| {
                 operation.transaction_id.as_deref() == Some(transaction_id)
-                    && matches!(operation.phase, SplitPhase::FastPath | SplitPhase::Periodic)
+                    && matches!(
+                        operation.phase,
+                        OperationPhase::FastPath | OperationPhase::Periodic
+                    )
             })
             .map(|(operation_id, _)| *operation_id)
             .collect::<Vec<_>>();
@@ -664,7 +867,10 @@ impl SplitReconciliation {
             .operations
             .get(&operation_id)
             .is_some_and(|operation| {
-                matches!(operation.phase, SplitPhase::FastPath | SplitPhase::Periodic)
+                matches!(
+                    operation.phase,
+                    OperationPhase::FastPath | OperationPhase::Periodic
+                )
             });
 
         if removable {
@@ -678,8 +884,8 @@ impl SplitReconciliation {
             return;
         };
 
-        if operation.phase == SplitPhase::FastPath {
-            operation.phase = SplitPhase::Periodic;
+        if operation.phase == OperationPhase::FastPath {
+            operation.phase = OperationPhase::Periodic;
         }
     }
 
@@ -723,7 +929,7 @@ impl SplitReconciliation {
                 {
                     Ok(Ok(transaction)) => match transaction.state {
                         RelayerTransactionState::Confirmed => {
-                            state.confirm_operation(operation_id, &transaction_id);
+                            state.confirm_operation(operation_id, &transaction_id).await;
                             return;
                         }
                         RelayerTransactionState::Failed | RelayerTransactionState::Invalid => {
@@ -734,19 +940,19 @@ impl SplitReconciliation {
                     },
                     Ok(Err(e)) if !e.is_retryable() => {
                         log::warn!(
-                            "Split transaction {transaction_id} fast-path query failed with non-retryable error: {e}"
+                            "Position transaction {transaction_id} fast-path query failed with non-retryable error: {e}"
                         );
                         state.abandon_operation(operation_id);
                         return;
                     }
                     Ok(Err(e)) => {
                         log::debug!(
-                            "Split transaction {transaction_id} fast-path query failed: {e}; retrying"
+                            "Position transaction {transaction_id} fast-path query failed: {e}; retrying"
                         );
                     }
                     Err(_) => {
                         log::debug!(
-                            "Split transaction {transaction_id} fast-path query timed out; retrying"
+                            "Position transaction {transaction_id} fast-path query timed out; retrying"
                         );
                     }
                 }
@@ -758,27 +964,28 @@ impl SplitReconciliation {
         });
     }
 
-    fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.inner.lock().generation
     }
 }
 
-/// Releases an unsubmitted split operation when submission is abandoned.
+/// Releases an unsubmitted position operation when submission is abandoned.
 #[derive(Debug)]
-pub(crate) struct SplitOperationGuard {
-    state: Arc<SplitReconciliation>,
+pub(crate) struct PositionOperationGuard {
+    state: Arc<PositionReconciliation>,
     operation_id: u64,
     armed: bool,
 }
 
-impl SplitOperationGuard {
-    pub(crate) fn finish(&mut self, transaction_id: &str, state: &RelayerTransactionState) {
+impl PositionOperationGuard {
+    pub(crate) async fn finish(&mut self, transaction_id: &str, state: &RelayerTransactionState) {
         self.armed = false;
 
         match state {
             RelayerTransactionState::Confirmed => {
                 self.state
-                    .confirm_operation(self.operation_id, transaction_id);
+                    .confirm_operation(self.operation_id, transaction_id)
+                    .await;
             }
             RelayerTransactionState::Failed | RelayerTransactionState::Invalid => {
                 self.state.abandon_operation(self.operation_id);
@@ -791,7 +998,7 @@ impl SplitOperationGuard {
     }
 }
 
-impl Drop for SplitOperationGuard {
+impl Drop for PositionOperationGuard {
     fn drop(&mut self) {
         if self.armed {
             self.state.abandon_operation(self.operation_id);
@@ -799,7 +1006,7 @@ impl Drop for SplitOperationGuard {
     }
 }
 
-fn clear_inner(inner: &mut SplitInner) {
+fn clear_inner(inner: &mut ReconciliationInner) {
     inner.operations.clear();
     inner.leg_revisions.clear();
     inner.completed_transactions.clear();
@@ -808,7 +1015,10 @@ fn clear_inner(inner: &mut SplitInner) {
     inner.generation = inner.generation.saturating_add(1);
 }
 
-fn bump_leg_revisions(inner: &mut SplitInner, legs: impl IntoIterator<Item = InstrumentId>) {
+fn bump_leg_revisions(
+    inner: &mut ReconciliationInner,
+    legs: impl IntoIterator<Item = InstrumentId>,
+) {
     inner.revision = inner.revision.saturating_add(1);
     let revision = inner.revision;
     for instrument_id in legs {
@@ -816,21 +1026,18 @@ fn bump_leg_revisions(inner: &mut SplitInner, legs: impl IntoIterator<Item = Ins
     }
 }
 
-fn discard_operation(inner: &mut SplitInner, operation_id: u64) {
+fn discard_operation(inner: &mut ReconciliationInner, operation_id: u64) {
     let Some(operation) = inner.operations.remove(&operation_id) else {
         return;
     };
 
-    bump_leg_revisions(
-        inner,
-        operation.legs.into_iter().map(|leg| leg.instrument_id),
-    );
+    bump_leg_revisions(inner, operation.revision_legs);
 }
 
 pub(super) async fn fetch_conditional_balances(
     http_client: &PolymarketClobHttpClient,
     signature_type: PolymarketSignatureType,
-    legs: &[SplitLeg],
+    legs: &[TrackedPositionLeg],
 ) -> AHashMap<InstrumentId, Decimal> {
     let mut balances = AHashMap::new();
 
@@ -900,164 +1107,4 @@ pub(super) fn explicit_conditional_quantity_report(
         None,
         None,
     ))
-}
-
-fn split_complete_payload(
-    account_id: AccountId,
-    condition_id: &str,
-    transaction_id: &str,
-    legs: &[SplitLeg],
-    amount: Decimal,
-) -> String {
-    serde_json::json!({
-        "account_id": account_id.to_string(),
-        "condition_id": condition_id,
-        "transaction_id": transaction_id,
-        "legs": legs
-            .iter()
-            .map(|leg| {
-                serde_json::json!({
-                    "instrument_id": leg.instrument_id.to_string(),
-                    "quantity_delta": amount.to_string(),
-                })
-            })
-            .collect::<Vec<_>>(),
-        "pusd_delta": (-amount).to_string(),
-    })
-    .to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use ahash::AHashSet;
-    use nautilus_common::{messages::ExecutionEvent, signal::Signal};
-    use nautilus_model::{
-        enums::AccountType,
-        identifiers::{AccountId, InstrumentId, TraderId},
-        types::{Currency, Money},
-    };
-    use parking_lot::Mutex;
-    use rust_decimal_macros::dec;
-
-    use super::*;
-    use crate::execution::collateral::AppliedBalance;
-
-    #[tokio::test]
-    async fn confirmed_split_retries_application_without_relayer_query() {
-        let account_id = AccountId::from("POLYMARKET-001");
-        let legs = vec![
-            SplitLeg {
-                instrument_id: InstrumentId::from("0xabc-1.POLYMARKET"),
-                token_id: "1".to_string(),
-                asset_type: AssetType::Conditional,
-            },
-            SplitLeg {
-                instrument_id: InstrumentId::from("0xabc-2.POLYMARKET"),
-                token_id: "2".to_string(),
-                asset_type: AssetType::Conditional,
-            },
-        ];
-        let mut inner = SplitInner {
-            active: true,
-            next_id: 1,
-            revision: 1,
-            ..SplitInner::default()
-        };
-        inner.operations.insert(
-            1,
-            SplitOperation {
-                condition_id: "0xabc".to_string(),
-                legs: legs.clone(),
-                amount: dec!(2.25),
-                transaction_id: Some("tx-1".to_string()),
-                phase: SplitPhase::FastPath,
-                last_polled_command: None,
-            },
-        );
-        let settlement = Arc::new(SettlementRegistry::new(account_id));
-        let collateral = Arc::new(Mutex::new(CollateralLocks::default()));
-        let mut emitter = ExecutionEventEmitter::new(
-            get_atomic_clock_realtime(),
-            TraderId::from("TRADER-001"),
-            account_id,
-            AccountType::Cash,
-            Some(Currency::pUSD()),
-        );
-        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        emitter.set_sender(sender);
-        let state = SplitReconciliation {
-            account_id,
-            deposit_wallet: Address::ZERO,
-            inner: Mutex::new(inner),
-            relayer: Mutex::new(None),
-            collateral_locks: Arc::clone(&collateral),
-            settlement: Arc::clone(&settlement),
-            emitter,
-        };
-
-        state.confirm_operation(1, "tx-1");
-        {
-            let inner = state.inner.lock();
-            assert_eq!(inner.operations[&1].phase, SplitPhase::Confirmed);
-            assert!(inner.completed_transactions.is_empty());
-        }
-
-        let covered = legs
-            .iter()
-            .map(|leg| leg.instrument_id)
-            .collect::<AHashSet<_>>();
-        state.record_report(UUID4::new(), 1, &covered, AHashSet::new());
-        assert_eq!(state.inner.lock().operations[&1].legs.len(), 2);
-
-        {
-            let mut collateral = collateral.lock();
-            let ticket = collateral.begin_refresh(&settlement);
-            assert!(matches!(
-                collateral.apply_refresh(ticket, Money::from("100 pUSD"), UnixNanos::from(1_u64),),
-                Ok(AppliedBalance::Fresh(_)),
-            ));
-        }
-
-        let gate = state.begin_report(UUID4::new()).await;
-        {
-            let inner = state.inner.lock();
-            assert_eq!(inner.operations[&1].phase, SplitPhase::Completed);
-            assert!(inner.completed_transactions.contains("tx-1"));
-        }
-        assert_eq!(
-            collateral
-                .lock()
-                .available_for_market_buy(Money::from("100 pUSD"), &AHashSet::new())
-                .unwrap(),
-            dec!(97.75),
-        );
-
-        let mut account_states = 0;
-        let mut signals = 0;
-
-        while let Ok(event) = events.try_recv() {
-            match event {
-                ExecutionEvent::Account(_) => account_states += 1,
-                ExecutionEvent::Data(data) => {
-                    let signal = data
-                        .data
-                        .as_ref()
-                        .as_any()
-                        .downcast_ref::<Signal>()
-                        .expect("expected split completion signal");
-                    assert_eq!(signal.name.as_str(), SIGNAL_NAME);
-                    signals += 1;
-                }
-                _ => panic!("unexpected split application event"),
-            }
-        }
-        assert_eq!(account_states, 1);
-        assert_eq!(signals, 1);
-
-        state.record_report(gate.command_id, gate.revision, &covered, AHashSet::new());
-        assert!(!state.inner.lock().operations.contains_key(&1));
-
-        state.begin_report(UUID4::new()).await;
-        assert!(events.try_recv().is_err());
-    }
 }

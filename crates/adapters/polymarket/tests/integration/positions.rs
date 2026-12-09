@@ -66,6 +66,7 @@ struct TestServerState {
     wallet: Arc<tokio::sync::Mutex<String>>,
     owner: Arc<tokio::sync::Mutex<String>>,
     market: Arc<tokio::sync::Mutex<Value>>,
+    markets_by_condition: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     market_responses: Arc<tokio::sync::Mutex<VecDeque<(Value, Duration)>>>,
     market_status: Arc<tokio::sync::Mutex<StatusCode>>,
     nonce: Arc<tokio::sync::Mutex<Value>>,
@@ -101,6 +102,7 @@ impl Default for TestServerState {
             wallet: Arc::new(tokio::sync::Mutex::new(TEST_DEPOSIT_WALLET.into())),
             owner: Arc::new(tokio::sync::Mutex::new(TEST_SIGNER.into())),
             market: Arc::new(tokio::sync::Mutex::new(market_json(false))),
+            markets_by_condition: Arc::default(),
             market_responses: Arc::default(),
             market_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
             nonce: Arc::new(tokio::sync::Mutex::new(
@@ -160,10 +162,26 @@ async fn handle_market(
     State(state): State<TestServerState>,
     Path(condition_id): Path<String>,
 ) -> Response {
-    state.market_requests.lock().await.push(condition_id);
+    state
+        .market_requests
+        .lock()
+        .await
+        .push(condition_id.clone());
     let status = *state.market_status.lock().await;
-    let market = state.market_responses.lock().await.pop_front();
-    let body = if let Some((body, delay)) = market {
+    let mapped = state
+        .markets_by_condition
+        .lock()
+        .await
+        .get(&condition_id)
+        .cloned();
+    let market = if mapped.is_none() {
+        state.market_responses.lock().await.pop_front()
+    } else {
+        None
+    };
+    let body = if let Some(body) = mapped {
+        body
+    } else if let Some((body, delay)) = market {
         tokio::time::sleep(delay).await;
         body
     } else {
@@ -328,6 +346,31 @@ pub(super) async fn split_test_client(
     ]);
     *state.market.lock().await = market;
     *state.submit_body.lock().await = submit;
+    let address = start_mock_server(state.clone()).await;
+    SplitTestClient {
+        client: position_client_with_timeout(&address, 8),
+        wallet: wallet_address(&address),
+        submit_count: state.submit_count,
+        submit_gate: state.submit_gate,
+        rpc_code_gate: state.rpc_code_gate,
+        #[cfg(feature = "test-cache-persistence")]
+        poll_gate: state.poll_gate,
+        nonce: state.nonce,
+        poll_pages: state.poll_pages,
+        poll_statuses: state.poll_statuses,
+        rpc_reads: state.rpc_reads,
+    }
+}
+
+pub(super) async fn convert_test_client(
+    markets: HashMap<String, Value>,
+    submit: Value,
+    no_balance_base_units: u64,
+) -> SplitTestClient {
+    let state = TestServerState::default();
+    *state.markets_by_condition.lock().await = markets;
+    *state.submit_body.lock().await = submit;
+    *state.position_balances.lock().await = [no_balance_base_units, no_balance_base_units];
     let address = start_mock_server(state.clone()).await;
     SplitTestClient {
         client: position_client_with_timeout(&address, 8),
@@ -2028,4 +2071,334 @@ async fn test_rpc_response_errors_do_not_expose_provider_text(
 
         assert_eq!(error.is_retryable(), status == 429 || status == 500);
     }
+}
+
+fn v1_neg_risk_market_json(
+    condition_id: &str,
+    neg_risk_market_id: &str,
+    question_index: u8,
+    yes_token: &str,
+    no_token: &str,
+) -> Value {
+    let prefix = &neg_risk_market_id[..neg_risk_market_id.len() - 2];
+    let question_id = format!("{prefix}{question_index:02x}");
+    json!({
+        "version": "v1",
+        "condition_id": condition_id,
+        "closed": false,
+        "neg_risk": true,
+        "neg_risk_market_id": neg_risk_market_id,
+        "question_id": question_id,
+        "tokens": [
+            {"token_id": yes_token, "outcome": "Yes", "winner": false},
+            {"token_id": no_token, "outcome": "No", "winner": false}
+        ]
+    })
+}
+
+fn v2_neg_risk_market_json(arity: u16, condition_index: u16) -> Value {
+    let mut bytes = [0x23_u8; 31];
+    bytes[0] = 2;
+    bytes[17..19].copy_from_slice(&arity.to_be_bytes());
+    bytes[29..31].copy_from_slice(&condition_index.to_be_bytes());
+    let condition = format!("0x{}00", alloy_primitives::hex::encode(bytes));
+    let yes = alloy_primitives::U256::from_str_radix(&condition[2..], 16).unwrap();
+    json!({
+        "version": "v2",
+        "condition_id": condition,
+        "closed": false,
+        "neg_risk": true,
+        "tokens": [
+            {"token_id": (yes + alloy_primitives::U256::from(1_u8)).to_string(), "outcome": "No", "winner": false},
+            {"token_id": yes.to_string(), "outcome": "Yes", "winner": false}
+        ]
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_v1_convert_positions_encodes_bitmask_and_targets_neg_risk_adapter() {
+    let state = TestServerState::default();
+    let nrm_id = format!("0x{}00", "ab".repeat(31));
+    let cid_a = format!("0x{}01", "11".repeat(31));
+    let cid_b = format!("0x{}03", "22".repeat(31));
+    state.markets_by_condition.lock().await.insert(
+        cid_a.clone(),
+        v1_neg_risk_market_json(&cid_a, &nrm_id, 0, "1001", "1002"),
+    );
+    state.markets_by_condition.lock().await.insert(
+        cid_b.clone(),
+        v1_neg_risk_market_json(&cid_b, &nrm_id, 2, "2001", "2002"),
+    );
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = position_client(&addr);
+    let tx = client
+        .convert_positions(&[&cid_a, &cid_b], dec!(1.5))
+        .await
+        .unwrap();
+    let outcome = tx.wait().await.unwrap();
+    assert_eq!(
+        outcome,
+        PolymarketPositionOutcome::Confirmed {
+            transaction_id: "tx-1".into(),
+            transaction_hash: Some("0xabc".into()),
+        }
+    );
+
+    let expected = nautilus_polymarket::positions::calldata::encode_convert_positions(
+        &nrm_id,
+        alloy_primitives::U256::from(0b101_u8),
+        dec!(1.5),
+    )
+    .unwrap();
+    let submit = state.last_submit.lock().await.clone().unwrap();
+    assert_eq!(
+        submit["depositWalletParams"]["calls"],
+        json!([
+            {
+                "target": format!("{NEG_RISK_CTF_COLLATERAL_ADAPTER:#x}"),
+                "value": "0",
+                "data": format!("{}", expected.data),
+            }
+        ])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_v1_convert_positions_rejects_inactive_other_empty_tokens() {
+    let state = TestServerState::default();
+    let nrm_id = format!("0x{}00", "ab".repeat(31));
+    let cid_other = format!("0x{}09", "33".repeat(31));
+    state.markets_by_condition.lock().await.insert(
+        cid_other.clone(),
+        v1_neg_risk_market_json(&cid_other, &nrm_id, 9, "", ""),
+    );
+
+    let addr = start_mock_server(state.clone()).await;
+    let error = position_client(&addr)
+        .convert_positions(&[&cid_other], dec!(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::BadRequest(_)));
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_convert_positions_validation_rejections() {
+    let state = TestServerState::default();
+    let nrm_a = format!("0x{}00", "aa".repeat(31));
+    let nrm_b = format!("0x{}00", "bb".repeat(31));
+    let cid_a = format!("0x{}01", "11".repeat(31));
+    let cid_b = format!("0x{}02", "22".repeat(31));
+    let cid_non_nr = format!("0x{}03", "33".repeat(31));
+    let v2_nr = v2_neg_risk_market_json(3, 0);
+    let v2_cid = v2_nr["condition_id"].as_str().unwrap().to_string();
+    let v2_bin = market_v2_json(1);
+    let v2_bin_cid = v2_bin["condition_id"].as_str().unwrap().to_string();
+
+    {
+        let mut markets = state.markets_by_condition.lock().await;
+        markets.insert(
+            cid_a.clone(),
+            v1_neg_risk_market_json(&cid_a, &nrm_a, 0, "101", "102"),
+        );
+        markets.insert(
+            cid_b.clone(),
+            v1_neg_risk_market_json(&cid_b, &nrm_b, 1, "201", "202"),
+        );
+        markets.insert(
+            cid_non_nr.clone(),
+            json!({
+                "version": "v1",
+                "condition_id": cid_non_nr,
+                "closed": false,
+                "neg_risk": false,
+                "tokens": [
+                    {"token_id": "301", "outcome": "Yes", "winner": false},
+                    {"token_id": "302", "outcome": "No", "winner": false}
+                ]
+            }),
+        );
+        markets.insert(v2_cid.clone(), v2_nr);
+        markets.insert(v2_bin_cid.clone(), v2_bin);
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = position_client(&addr);
+
+    // Empty condition_ids
+    assert!(matches!(
+        client.convert_positions(&[], dec!(1)).await,
+        Err(Error::BadRequest(_))
+    ));
+    // Non-neg-risk V1
+    assert!(matches!(
+        client.convert_positions(&[&cid_non_nr], dec!(1)).await,
+        Err(Error::BadRequest(_))
+    ));
+    // Duplicate V1 condition
+    assert!(matches!(
+        client.convert_positions(&[&cid_a, &cid_a], dec!(1)).await,
+        Err(Error::BadRequest(_))
+    ));
+    // Mismatched V1 neg_risk_market_id
+    assert!(matches!(
+        client.convert_positions(&[&cid_a, &cid_b], dec!(1)).await,
+        Err(Error::BadRequest(_))
+    ));
+    // Mixed V1 and V2 protocols
+    assert!(matches!(
+        client.convert_positions(&[&cid_a, &v2_cid], dec!(1)).await,
+        Err(Error::BadRequest(_))
+    ));
+    // V2 BinaryModule (0x01)
+    assert!(matches!(
+        client.convert_positions(&[&v2_bin_cid], dec!(1)).await,
+        Err(Error::BadRequest(_))
+    ));
+
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+}
+
+#[rstest]
+#[case::single_leg(1)]
+#[case::multi_leg(2)]
+#[tokio::test]
+async fn test_v2_convert_positions_batches_converts_and_horizontal_merge(#[case] leg_count: usize) {
+    let state = TestServerState::default();
+    let market0 = v2_neg_risk_market_json(3, 0);
+    let market1 = v2_neg_risk_market_json(3, 2);
+    let cid0 = market0["condition_id"].as_str().unwrap().to_string();
+    let cid1 = market1["condition_id"].as_str().unwrap().to_string();
+    {
+        let mut markets = state.markets_by_condition.lock().await;
+        markets.insert(cid0.clone(), market0);
+        markets.insert(cid1.clone(), market1);
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = position_client(&addr);
+    let amount = dec!(0.5);
+    let cids: Vec<&str> = if leg_count == 1 {
+        vec![&cid0]
+    } else {
+        vec![&cid0, &cid1]
+    };
+
+    let outcome = client
+        .convert_positions(&cids, amount)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PolymarketPositionOutcome::Confirmed {
+            transaction_id: "tx-1".into(),
+            transaction_hash: Some("0xabc".into()),
+        }
+    );
+
+    let submit = state.last_submit.lock().await.clone().unwrap();
+    let calls = submit["depositWalletParams"]["calls"].as_array().unwrap();
+    let expected0 =
+        nautilus_polymarket::positions::calldata::encode_convert_position_v2(&cid0, amount)
+            .unwrap();
+
+    if leg_count == 1 {
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["target"], format!("{ROUTER:#x}"));
+        assert_eq!(calls[0]["data"], format!("{}", expected0.data));
+    } else {
+        let expected1 =
+            nautilus_polymarket::positions::calldata::encode_convert_position_v2(&cid1, amount)
+                .unwrap();
+        let event_bytes = alloy_primitives::hex::decode(&cid0[2..60]).unwrap();
+        let event_id = alloy_primitives::FixedBytes::<29>::from_slice(&event_bytes);
+        let expected_merge = nautilus_polymarket::positions::calldata::encode_horizontal_merge_v2(
+            event_id,
+            alloy_primitives::U256::from(500_000_u64),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["target"], format!("{ROUTER:#x}"));
+        assert_eq!(calls[0]["data"], format!("{}", expected0.data));
+        assert_eq!(calls[1]["target"], format!("{ROUTER:#x}"));
+        assert_eq!(calls[1]["data"], format!("{}", expected1.data));
+        assert_eq!(calls[2]["target"], format!("{ROUTER:#x}"));
+        assert_eq!(calls[2]["data"], format!("{}", expected_merge.data));
+    }
+
+    // Verify Router operator approval and NO balance RPC checks were performed
+    let reads = state.rpc_reads.lock().await;
+    assert!(reads.iter().any(|read| {
+        read["params"][0]["to"] == format!("{POSITION_MANAGER:#x}")
+            && read["params"][0]["data"]
+                .as_str()
+                .is_some_and(|data| data.starts_with("0xe985e9c5"))
+    }));
+    let no_balance_reads = reads
+        .iter()
+        .filter(|read| {
+            read["params"][0]["to"] == format!("{POSITION_MANAGER:#x}")
+                && read["params"][0]["data"]
+                    .as_str()
+                    .is_some_and(|data| data.starts_with("0x00fdd58e"))
+        })
+        .count();
+    assert_eq!(no_balance_reads, leg_count);
+}
+
+#[rstest]
+#[case::missing_operator(false, 2_000_000)]
+#[case::insufficient_no_balance(true, 499_999)]
+#[tokio::test]
+async fn test_v2_convert_positions_refuses_missing_operator_or_balance(
+    #[case] operator_approved: bool,
+    #[case] no_balance: u64,
+) {
+    let state = TestServerState::default();
+    let market = v2_neg_risk_market_json(3, 0);
+    let cid = market["condition_id"].as_str().unwrap().to_string();
+    state
+        .markets_by_condition
+        .lock()
+        .await
+        .insert(cid.clone(), market);
+    *state.router_operator.lock().await = operator_approved;
+    state.position_balances.lock().await[1] = no_balance;
+
+    let addr = start_mock_server(state.clone()).await;
+    let error = position_client(&addr)
+        .convert_positions(&[&cid], dec!(0.5))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::BadRequest(_)));
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_v2_convert_positions_rejects_synthetic_other_condition() {
+    let state = TestServerState::default();
+    let market_other = v2_neg_risk_market_json(3, 3);
+    let cid_other = market_other["condition_id"].as_str().unwrap().to_string();
+    state
+        .markets_by_condition
+        .lock()
+        .await
+        .insert(cid_other.clone(), market_other);
+
+    let addr = start_mock_server(state.clone()).await;
+    let error = position_client(&addr)
+        .convert_positions(&[&cid_other], dec!(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::BadRequest(_)));
+    assert!(error.to_string().contains("synthetic Other"));
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
 }

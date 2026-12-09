@@ -249,7 +249,7 @@ impl PolymarketExecutionClientConfig {
     /// Configuration for the Polymarket execution client.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (account_id=None, private_key=None, api_key=None, api_secret=None, passphrase=None, funder=None, signature_type=None, base_url_http=None, base_url_ws=None, base_url_data_api=None, http_timeout_secs=None, max_retries=None, retry_delay_initial_ms=None, retry_delay_max_ms=None, heartbeat_enabled=None, transport_backend=None, proxy_url=None, instrument_config=None, signer_type=None, base_url_gamma=None, split_reconciliation_enabled=false))]
+    #[pyo3(signature = (account_id=None, private_key=None, api_key=None, api_secret=None, passphrase=None, funder=None, signature_type=None, base_url_http=None, base_url_ws=None, base_url_data_api=None, http_timeout_secs=None, max_retries=None, retry_delay_initial_ms=None, retry_delay_max_ms=None, heartbeat_enabled=None, transport_backend=None, proxy_url=None, instrument_config=None, signer_type=None, base_url_gamma=None, position_reconciliation_enabled=false))]
     fn py_new(
         account_id: Option<String>,
         private_key: Option<String>,
@@ -271,7 +271,7 @@ impl PolymarketExecutionClientConfig {
         instrument_config: Option<PolymarketInstrumentProviderConfig>,
         signer_type: Option<PolymarketSignerType>,
         base_url_gamma: Option<String>,
-        split_reconciliation_enabled: bool,
+        position_reconciliation_enabled: bool,
     ) -> PyResult<Self> {
         let default = Self::default();
         let config = Self {
@@ -283,7 +283,7 @@ impl PolymarketExecutionClientConfig {
             funder,
             signature_type: signature_type.unwrap_or(default.signature_type),
             signer_type: signer_type.unwrap_or_default(),
-            split_reconciliation_enabled,
+            position_reconciliation_enabled,
             base_url_http,
             base_url_ws,
             base_url_data_api,

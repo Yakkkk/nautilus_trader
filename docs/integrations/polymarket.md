@@ -14,7 +14,7 @@ covers market data, trade execution, session key administration, and Deposit Wal
 
 The adapter supports market data and resolution for Conditional Tokens Framework (CTF) markets with
 protocol `v1` and Protocol V2 markets with protocol `v2`. Execution and account reconciliation support both
-protocols. Deposit Wallet split, merge, and redeem support both protocols. Market protocol is separate
+protocols. Deposit Wallet split, merge, convert, and redeem support both protocols. Market protocol is separate
 from CLOB service version `2` and the `CTFExchangeV2` signed order structure.
 
 The market's explicit `version` selects `clobTokenIds` (JSON text) for `v1` or `positionIds` (an array of
@@ -356,7 +356,7 @@ client requires them only for [PolyBolt reference-price subscriptions](#polybolt
 
 ### Relayer credentials
 
-Deposit Wallet approvals, split, merge, and redeem operations require a Relayer API key. Create one under
+Deposit Wallet approvals, split, merge, convert, and redeem operations require a Relayer API key. Create one under
 Settings > API Keys > Relayer API Keys, as described in
 [Connect your account](https://docs.polymarket.com/trading/wallets-auth#connect-your-account), then set:
 
@@ -551,14 +551,15 @@ that authorization remains active.
 ## Position operations
 
 `PolymarketPositionClient` splits pUSD into complete outcome-token sets, merges complete sets back
-to pUSD, and redeems resolved CTF and V2 positions. It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances),
+to pUSD, converts negative-risk `No` positions into complementary `Yes` positions (plus released
+pUSD when converting multiple conditions), and redeems resolved CTF and V2 positions. It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances),
 which Relayer policy blocks for bounded Deposit Wallet limits.
 The client supports Deposit Wallet (`PolymarketSignatureType::Poly1271`) only. Safe, Proxy, and EOA paths are not available. The client does not deploy wallets, batch
 unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products are unsupported.
 
 ### Inputs and approvals
 
-Each split, merge, or redeem call verifies the public CLOB market's explicit protocol, condition ID,
+Each split, merge, convert, or redeem call verifies the public CLOB market's explicit protocol, condition ID,
 and `neg_risk` value.
 CTF calls use the standard or negative-risk collateral adapter. V2 calls use
 [Router and PositionManager](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations)
@@ -566,8 +567,18 @@ with verified binary or negative-risk position IDs. Callers do not supply contra
 
 - **Condition IDs**: Both protocols require a `0x` prefix. CTF requires a 32-byte value. V2 accepts native
   31-byte IDs or 32-byte IDs with a zero final byte. Nonzero padding is rejected before narrowing.
-- **Split and merge amounts**: Positive pUSD decimals exactly representable at six decimal places, with no
+- **Split, merge, and convert amounts**: Positive pUSD decimals exactly representable at six decimal places, with no
   rounding. Amounts use pUSD units, never base units. `"max"` is not accepted.
+- **Negative-risk conversion**: `convert_positions(condition_ids, amount)` converts `amount` shares of the
+  `No` outcome across one or more distinct negative-risk conditions sharing the same event (`neg_risk_market_id`
+  on `v1` CTF or `bytes29` `eventId` on `v2` `NegRiskModule`). Mixed protocols, non-negative-risk markets,
+  duplicate conditions or indices, and inactive `v1` `"Other"` or placeholder markets with empty CLOB
+  `token_id` values are rejected before signing. On `v1`, the client packs one `convertPositions` call with
+  the question-index bitmask. On `v2`, the client verifies `Router` operator approval and all input `No`
+  balances before signing, packs one `Router.convert` call per input condition, and appends one
+  `Router.horizontalMerge(eventId, (k - 1) * amount)` call in the same Deposit Wallet batch when `k >= 2`
+  to burn the duplicate minted `Yes` basket (including synthetic `Yes(Other)`) and release `(k - 1) * amount`
+  pUSD atomically.
 - **CTF redemption**: `redeem_positions(condition_id)` redeems both binary index sets `[1, 2]` without
   an amount argument.
 - **V2 redemption**: `redeem_position(condition_id, outcome_index, amount)` redeems an explicit positive
@@ -610,10 +621,10 @@ an individual condition-resolution event. Refresh wallet balances after confirma
 
 **Approvals are not submitted automatically.** Grant them from the Deposit Wallet before submitting:
 
-| Operation       | CTF collateral adapter approval       | V2 Router approval                 |
-| --------------- | ------------------------------------- | ---------------------------------- |
-| Split           | Spend the wallet's pUSD.              | Spend the wallet's pUSD.           |
-| Merge or redeem | Act as a Conditional Tokens operator. | Act as a PositionManager operator. |
+| Operation                 | CTF collateral adapter approval       | V2 Router approval                 |
+| ------------------------- | ------------------------------------- | ---------------------------------- |
+| Split                     | Spend the wallet's pUSD.              | Spend the wallet's pUSD.           |
+| Merge, convert, or redeem | Act as a Conditional Tokens operator. | Act as a PositionManager operator. |
 
 V2 calls check balances and Router permissions on the Deposit Wallet holding the assets before submission.
 Merge checks both outcome balances. CTF and ExchangeV3 trading approvals do not authorize Router.
@@ -668,39 +679,69 @@ Call `wait()` once to poll until a `PolymarketPositionOutcome` is available.
 A second `wait()` on the same Python handle raises. The
 handle retains its `transaction_id` after waiting starts, including after cancellation or an error.
 
-### Reconcile splits in a live node
+### Reconcile splits and converts in a live node
 
-Enable `split_reconciliation_enabled` on the Polymarket execution client for the Owner account.
+Enable `position_reconciliation_enabled` on the Polymarket execution client for the Owner account.
 Configure a positive `position_check_interval_secs` and enable `generate_missing_orders` on the
-live execution engine. Include both outcomes in the node's instrument and reconciliation scope.
+live execution engine. Include the traded outcomes in the node's instrument and reconciliation scope.
 After building the node, bind the position client to the execution account's `AccountId` with
-`bind_split_reconciliation`. Both clients must use the same Deposit Wallet. In Rust the binding
+`bind_position_reconciliation`. Both clients must use the same Deposit Wallet. In Rust the binding
 method returns the bound client. In Python it updates the client in place.
 
-Subscribe to `polymarket_split_complete` to read the split deltas in
-`on_signal`. The signal's value is a JSON object with `account_id`, `condition_id`,
-`transaction_id`, `legs`, and `pusd_delta`. `legs` contains one object per outcome with
-`instrument_id` and a positive `quantity_delta`; `pusd_delta` is the negative pUSD debit. Both
-values are decimal strings.
+Subscribe to `polymarket_split_complete` to read split deltas or `polymarket_convert_complete` to
+read conversion deltas in `on_signal`:
 
-The signal fires once per confirmed transaction ID in the process as soon as the Relayer reports
-confirmation, after the node has subtracted the exact submitted split amount from the current
-local pUSD total. It does not wait for a CLOB balance GET, a Data API position response, a fill
-query, an additional RPC, or a fixed delay. If periodic reconciliation already applied the wallet
-debit, the callback can temporarily show a further subtraction (for example 37.75 to 35.50); the
-next ordinary balance refresh restores the remote total. Remote balances and formal positions can
-still show the pre-split state when the callback runs. The deltas come from the submitted split
-amount, not from Data API approximate sizes, cached positions, or later CLOB readings. The same
-debit is projected into the collateral used by fee-adjusted market BUY planning until the next
-applied account refresh, so a BUY prepared against a pre-split CLOB total in that window sees the
-effective reduction.
+- `polymarket_split_complete`: JSON object with `account_id`, `condition_id`, `transaction_id`,
+  `legs` (each with `instrument_id` and positive `quantity_delta`), and negative `pusd_delta`.
+- `polymarket_convert_complete`: JSON object with `account_id`, `group_id` (`neg_risk_market_id`
+  for `v1` or `0x`-prefixed 29-byte `event_id` for `v2`), `transaction_id`, `burned_legs` (each
+  with `instrument_id` and negative `quantity_delta`), `minted_legs` (loaded in-scope complementary
+  `Yes` instruments, each with `instrument_id` and positive `quantity_delta`), and `pusd_delta`
+  (`(k - 1) * amount`, `"0"` for single-condition converts). All quantities and amounts are exact
+  decimal strings.
+
+Before emitting either completion signal (and before applying a local split debit), the execution
+client refreshes the CLOB balance-allowance cache (`GET /balance-allowance/update`) in parallel
+for all in-scope tracked conditional legs (plus `COLLATERAL` when `pusd_delta > 0` for
+multi-condition converts, `k >= 2`) and projects the confirmed share deltas into `Cache` positions
+via deterministic UUID-v5 synthetic `FillReport`s enqueued strictly before the completion signal.
+Splits open minted legs at `0.5` (preserving `0.5 + 0.5 = 1.0` pUSD cost basis), while conversions
+close or reduce burned `No` legs at their cached `avg_px_open` (falling back to `0.5` when absent)
+and open minted complementary `Yes` legs at the conserved residual cost basis
+`(sum(burned_avg_px) - pusd_credit_per_share) / minted_count` clamped to the instrument tick range.
+For multi-condition converts (`k >= 2`, `pusd_delta > 0`), after the parallel update wave the client
+reads the updated CLOB collateral balance and publishes `AccountState` strictly before emitting
+the projected fills and `polymarket_convert_complete` so released pUSD is never double-credited.
+As a result, both `cache.account(...)` and `cache.positions_open(...)` immediately reflect the
+post-operation balances and positions inside `on_signal`, even when Polymarket Data API
+`/v2/positions` has not yet indexed the newly minted shares. If any pre-signal refresh request fails
+or times out, the operation remains confirmed without updating positions or emitting the signal and
+is retried on the next periodic position check cycle.
+
+Each signal fires at most once per confirmed transaction ID in the process. For splits, the node
+conservatively subtracts the exact submitted split amount from the current local pUSD total before
+emitting the projected fills and signal; if periodic reconciliation already applied the wallet
+debit, the callback can temporarily show a further subtraction (for example 37.75 to 35.50) until
+the next ordinary balance refresh restores the remote total. The signal payload deltas come from the
+submitted amount, not from Data API approximate sizes, cached positions, or later CLOB readings. The
+split debit is also projected into the collateral used by fee-adjusted market BUY planning until the
+next applied account refresh.
+
+For conversions, unloaded sibling outcomes, inactive `v1` placeholders, and `v2` synthetic `"Other"`
+outcomes (`conditionIndex == arity`, which have no CLOB order book) are omitted from `minted_legs`.
+During position reconciliation, unmapped `v2` synthetic `"Other"` rows are skipped locally without
+querying CLOB `/markets`, and unsupported `v1` placeholder conditions with empty token IDs are
+filtered out. Tracked legs remain monitored after confirmation until a post-completion report
+without Data API/CLOB conflict covers them (including flattened burned legs omitted by Data API and
+confirmed `0` on CLOB).
 
 If the submit response includes a transaction ID and is still pending, the node starts querying
 the Relayer independently of the position cycle. It makes up to 20 attempts, starting
-immediately and waiting one second after each request before sending the next. Periodic
-reconciliation continues processing balances, positions, and fills while the submission or
-confirmation is pending. The position cycle takes over queries for the transaction ID as soon
-as fast polling ends if the transaction is still pending.
+immediately and waiting one second after each request before sending the next. While an operation is
+in flight, periodic reconciliation pauses synthetic total-balance fallback on the affected legs
+while continuing to process collateral balances, real CLOB fills, and unrelated positions. The
+position cycle takes over queries for the transaction ID as soon as fast polling ends if the
+transaction is still pending.
 
 PnL continues to aggregate the portion already booked into the account cache; a position still
 waiting for a valid opening price is omitted until normal reconciliation applies it. Missing Data
@@ -1330,13 +1371,13 @@ settlement report gate.
 
 ### Position management
 
-| Feature              | Binary options | Notes                                                                                       |
-| -------------------- | -------------- | ------------------------------------------------------------------------------------------- |
-| Query positions      | ✓              | Data API user positions, excluding resolved balances.                                       |
-| Split, merge, redeem | ✓              | CTF (`v1`) and V2 through Deposit Wallets; see [Position operations](#position-operations). |
-| Position mode        | -              | Binary outcome positions only.                                                              |
-| Leverage control     | -              | No leverage available.                                                                      |
-| Margin mode          | -              | No margin trading.                                                                          |
+| Feature                       | Binary options | Notes                                                                                       |
+| ----------------------------- | -------------- | ------------------------------------------------------------------------------------------- |
+| Query positions               | ✓              | Data API user positions, excluding resolved balances.                                       |
+| Split, merge, convert, redeem | ✓              | CTF (`v1`) and V2 through Deposit Wallets; see [Position operations](#position-operations). |
+| Position mode                 | -              | Binary outcome positions only.                                                              |
+| Leverage control              | -              | No leverage available.                                                                      |
+| Margin mode                   | -              | No margin trading.                                                                          |
 
 ### Order querying
 
@@ -3412,7 +3453,7 @@ Class/struct: `PolymarketExecutionClientConfig`.
 | `retry_delay_initial_ms`                            | `1,000`               | Initial retry delay in milliseconds.                                                                                  |
 | `retry_delay_max_ms`                                | `10,000`              | Maximum retry delay in milliseconds.                                                                                  |
 | `heartbeat_enabled`                                 | `false`               | Send an authenticated order-safety heartbeat immediately after execution readiness and every five seconds thereafter. |
-| `split_reconciliation_enabled`                      | `false`               | Enable in-process Deposit Wallet split reconciliation (`Poly1271` with configured `funder` required).                 |
+| `position_reconciliation_enabled`                   | `false`               | Enable in-process Deposit Wallet split and convert reconciliation (`Poly1271` with configured `funder` required).     |
 | `transport_backend`                                 | `Sockudo`             | WebSocket transport implementation.                                                                                   |
 | `instrument_config`                                 | `None`                | Same `PolymarketInstrumentProviderConfig` as the data client. Unmapped records use its `load_ids`.                    |
 

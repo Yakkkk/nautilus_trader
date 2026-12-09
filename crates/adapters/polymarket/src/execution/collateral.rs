@@ -36,7 +36,7 @@ pub(super) struct CollateralLocks {
     require_buy_confirmation: bool,
     unsettled: UnsettledBuySpend,
     last_effective_total: Option<Money>,
-    local_split_overlay: bool,
+    local_position_overlay: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,9 +66,9 @@ struct UnsettledBuySpend {
 }
 
 impl CollateralLocks {
-    pub(super) fn new(require_buy_confirmation: bool) -> Self {
+    pub(super) fn new(position_reconciliation_enabled: bool) -> Self {
         Self {
-            require_buy_confirmation,
+            require_buy_confirmation: position_reconciliation_enabled,
             ..Self::default()
         }
     }
@@ -88,7 +88,7 @@ impl CollateralLocks {
         let session = self.unsettled.session.saturating_add(1);
         self.reservations.clear();
         self.last_effective_total = None;
-        self.local_split_overlay = false;
+        self.local_position_overlay = false;
 
         self.unsettled = UnsettledBuySpend {
             session,
@@ -192,7 +192,7 @@ impl CollateralLocks {
             total.currency,
         )?;
 
-        self.local_split_overlay = false;
+        self.local_position_overlay = false;
         self.last_effective_total = Some(balance.total);
 
         let confirmed_release = !confirmed_spend.as_decimal().is_zero();
@@ -316,7 +316,7 @@ impl CollateralLocks {
         let remote_locked = self.project_lock(total, confirmed)?.locked;
         let remote_available = (total.as_decimal() - remote_locked.as_decimal()).max(Decimal::ZERO);
 
-        if self.local_split_overlay
+        if self.local_position_overlay
             && let Some(local_total) = self.last_effective_total
         {
             let local_locked = self.project_lock(local_total, &AHashSet::new())?.locked;
@@ -328,16 +328,16 @@ impl CollateralLocks {
         Ok(remote_available)
     }
 
-    pub(super) fn has_local_split_overlay(&self) -> bool {
-        self.local_split_overlay
+    pub(super) fn has_local_position_overlay(&self) -> bool {
+        self.local_position_overlay
     }
 
     pub(super) fn needs_forced_refresh(&self, confirmed: bool) -> bool {
-        confirmed || self.local_split_overlay || self.last_effective_total.is_none()
+        confirmed || self.local_position_overlay || self.last_effective_total.is_none()
     }
 
-    /// Applies a confirmed split debit to the current local collateral projection.
-    pub(super) fn apply_split_debit(
+    /// Applies a confirmed position debit to the current local collateral projection.
+    pub(super) fn apply_position_debit(
         &mut self,
         amount: Money,
         before_commit: impl FnOnce(&AccountBalance) -> anyhow::Result<()>,
@@ -347,13 +347,13 @@ impl CollateralLocks {
         };
         anyhow::ensure!(
             amount.currency == current_total.currency,
-            "split debit currency does not match collateral total"
+            "position debit currency does not match collateral total"
         );
 
         let effective_total = (current_total.as_decimal() - amount.as_decimal()).max(Decimal::ZERO);
         let effective_total = Money::from_decimal(effective_total, current_total.currency)?;
 
-        // Do not release confirmed BUY locks against a local total that precedes their refresh.
+        // Do not release confirmed BUY locks against a local total that precedes their refresh
         let locked = self.project_lock(effective_total, &AHashSet::new())?.locked;
         let balance = AccountBalance::from_total_and_locked(
             effective_total.as_decimal(),
@@ -363,9 +363,9 @@ impl CollateralLocks {
         before_commit(&balance)?;
 
         self.last_effective_total = Some(effective_total);
-        self.local_split_overlay = true;
+        self.local_position_overlay = true;
 
-        // Any refresh ticket issued before this local debit must not overwrite it.
+        // Any refresh ticket issued before this local debit must not overwrite it
         self.discard_inflight_refreshes();
 
         Ok(Some(balance))
@@ -392,7 +392,7 @@ impl CollateralLocks {
         let open_spend = self.open_spend(total, confirmed)?;
         let reserved = self.reservation_sum(total)?;
 
-        // A split debit is indistinguishable from a BUY debit in the aggregate total
+        // A position debit is indistinguishable from a BUY debit in the aggregate total
         let decrease = if self.require_buy_confirmation {
             Decimal::ZERO
         } else {
@@ -626,7 +626,7 @@ mod tests {
 
         let stale = locks.begin_refresh(&settlement);
         let balance = locks
-            .apply_split_debit(pusd("10"), |_| Ok(()))
+            .apply_position_debit(pusd("10"), |_| Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(balance.free, pusd("82"));
@@ -684,7 +684,7 @@ mod tests {
         confirm(&settlement, "BUY-1", "30");
 
         let balance = locks
-            .apply_split_debit(pusd("10"), |_| Ok(()))
+            .apply_position_debit(pusd("10"), |_| Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(balance.total, pusd("90"));
@@ -1321,5 +1321,53 @@ mod tests {
         assert_eq!(error.to_string(), "invalid Polymarket unsettled buy spend");
         assert!(locks.unsettled.open.contains_key(&TradeId::from("BUY-1")));
         assert!(locks.unsettled.open.contains_key(&TradeId::from("BUY-2")));
+    }
+
+    #[rstest]
+    fn position_debit_sets_overlay_and_clears_on_refresh_or_clear() {
+        let mut locks = CollateralLocks::default();
+        assert!(!locks.has_local_position_overlay());
+        assert!(locks.needs_forced_refresh(false));
+        assert!(
+            locks
+                .apply_position_debit(pusd("10"), |_| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+
+        apply(&mut locks, "100", 1);
+        assert!(!locks.has_local_position_overlay());
+        assert!(!locks.needs_forced_refresh(false));
+
+        let stale = begin_refresh(&mut locks);
+        let debited = locks
+            .apply_position_debit(pusd("25"), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            debited,
+            AccountBalance::new(pusd("75"), pusd("0"), pusd("75"))
+        );
+        assert!(locks.has_local_position_overlay());
+        assert!(locks.needs_forced_refresh(false));
+        assert!(matches!(
+            locks
+                .apply_refresh(stale, pusd("100"), UnixNanos::from(2))
+                .unwrap(),
+            AppliedBalance::Stale,
+        ));
+
+        apply(&mut locks, "75", 3);
+        assert!(!locks.has_local_position_overlay());
+        assert!(!locks.needs_forced_refresh(false));
+
+        locks
+            .apply_position_debit(pusd("5"), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(locks.has_local_position_overlay());
+        locks.clear_session();
+        assert!(!locks.has_local_position_overlay());
+        assert!(locks.needs_forced_refresh(false));
     }
 }

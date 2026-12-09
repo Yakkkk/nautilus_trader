@@ -1712,6 +1712,11 @@ pub(crate) async fn filter_unsupported_orders(
         .collect())
 }
 
+pub(crate) fn is_v2_synthetic_other_condition(condition_id: &str) -> bool {
+    crate::positions::calldata::parse_v2_neg_risk_condition(condition_id)
+        .is_ok_and(|parsed| parsed.is_synthetic_other())
+}
+
 pub(crate) async fn filter_unsupported_positions(
     http_client: &PolymarketClobHttpClient,
     positions: &mut Vec<DataApiPosition>,
@@ -1735,6 +1740,19 @@ pub(crate) async fn filter_unsupported_positions(
             && position_in_report_scope(position, instrument_filter, collection_load_ids)
             && !resolved_balances.excludes(position, instrument_id)
     };
+
+    positions.retain(|position| {
+        if requires_lookup(position) && is_v2_synthetic_other_condition(&position.condition_id) {
+            log::debug!(
+                "Skipping synthetic V2 Other Polymarket position {} for condition {}",
+                position.asset,
+                position.condition_id
+            );
+            return false;
+        }
+
+        true
+    });
 
     let conditions = positions
         .iter()
@@ -1794,6 +1812,14 @@ async fn unsupported_market_conditions<'a>(
         );
 
         let validation = validate_data_market_version(market.version.as_deref()).and_then(|_| {
+            anyhow::ensure!(
+                market
+                    .tokens
+                    .iter()
+                    .all(|token| !token.token_id.trim().is_empty()),
+                "Polymarket market {condition_id} has an empty outcome token ID",
+            );
+
             for token in &market.tokens {
                 validate_execution_market(market.version.as_deref(), &token.token_id)?;
             }
@@ -4598,5 +4624,137 @@ mod tests {
                 "1 in-scope historical fill(s) are unmapped; 1 confirmed maker trade(s) hold no owned maker order; 1 confirmed trade(s) have no event time; 4 venue order(s) have no eligible order report or in-scope cached order (V-1, V-2, V-3 and 1 more)"
             ),
         );
+    }
+
+    #[rstest]
+    fn test_is_v2_synthetic_other_condition() {
+        let make_v2 = |module: u8, arity: u16, idx: u16, padded: bool| {
+            let mut bytes = [0x11_u8; 31];
+            bytes[0] = module;
+            bytes[17..19].copy_from_slice(&arity.to_be_bytes());
+            bytes[29..31].copy_from_slice(&idx.to_be_bytes());
+            if padded {
+                format!("0x{}00", alloy_primitives::hex::encode(bytes))
+            } else {
+                format!("0x{}", alloy_primitives::hex::encode(bytes))
+            }
+        };
+
+        assert!(is_v2_synthetic_other_condition(&make_v2(2, 3, 3, false)));
+        assert!(is_v2_synthetic_other_condition(&make_v2(2, 3, 3, true)));
+        assert!(!is_v2_synthetic_other_condition(&make_v2(2, 3, 0, true)));
+        assert!(!is_v2_synthetic_other_condition(&make_v2(2, 3, 2, true)));
+        assert!(!is_v2_synthetic_other_condition(&make_v2(2, 0, 0, true)));
+        assert!(!is_v2_synthetic_other_condition(&make_v2(1, 3, 3, true)));
+        assert!(!is_v2_synthetic_other_condition(
+            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_filter_unsupported_positions_skips_v2_other_and_empty_v1_placeholder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Json, Router, extract::Path, routing::get};
+
+        use crate::common::credential::Credential;
+
+        let market_lookups = Arc::new(AtomicUsize::new(0));
+        let empty_v1_condition =
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let router = Router::new().route(
+            "/markets/{cid}",
+            get({
+                let lookups = Arc::clone(&market_lookups);
+                move |Path(cid): Path<String>| {
+                    let lookups = Arc::clone(&lookups);
+                    async move {
+                        lookups.fetch_add(1, Ordering::AcqRel);
+                        Json(serde_json::json!({
+                            "version": "v1",
+                            "condition_id": cid,
+                            "closed": false,
+                            "neg_risk": true,
+                            "tokens": [
+                                {"token_id": "", "outcome": "Yes", "winner": false},
+                                {"token_id": "", "outcome": "No", "winner": false}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let credential =
+            Credential::new("test-key".into(), "dGVzdA==".into(), "test-pass".into()).unwrap();
+        let http_client = PolymarketClobHttpClient::new(
+            credential,
+            "0x1111111111111111111111111111111111111111".to_string(),
+            Some(format!("http://{addr}")),
+            5,
+        )
+        .unwrap();
+
+        let mut other_bytes = [0x44_u8; 31];
+        other_bytes[0] = 2;
+        other_bytes[17..19].copy_from_slice(&3_u16.to_be_bytes());
+        other_bytes[29..31].copy_from_slice(&3_u16.to_be_bytes());
+        let other_cid = format!("0x{}00", alloy_primitives::hex::encode(other_bytes));
+
+        let instruments = AtomicMap::new();
+        let scope = ResolvedBalanceScope::from_cache(
+            &Cache::default(),
+            *crate::common::consts::POLYMARKET_VENUE,
+            AccountId::from("POLYMARKET-001"),
+        );
+
+        // V2 synthetic Other is skipped locally with zero CLOB lookups
+        let mut v2_positions = vec![DataApiPosition {
+            asset: "999999".to_string(),
+            condition_id: other_cid,
+            size: dec!(5),
+            avg_price: Some(dec!(0.5)),
+            redeemable: false,
+        }];
+        let remaining = filter_unsupported_positions(
+            &http_client,
+            &mut v2_positions,
+            &instruments,
+            None,
+            None,
+            &scope,
+        )
+        .await
+        .unwrap();
+        assert!(v2_positions.is_empty());
+        assert!(remaining.is_empty());
+        assert_eq!(market_lookups.load(Ordering::Acquire), 0);
+
+        // V1 inactive placeholder with empty token_id is filtered out
+        let mut v1_positions = vec![DataApiPosition {
+            asset: "12345".to_string(),
+            condition_id: empty_v1_condition.to_string(),
+            size: dec!(5),
+            avg_price: Some(dec!(0.5)),
+            redeemable: false,
+        }];
+        let remaining = filter_unsupported_positions(
+            &http_client,
+            &mut v1_positions,
+            &instruments,
+            None,
+            None,
+            &scope,
+        )
+        .await
+        .unwrap();
+        assert!(v1_positions.is_empty());
+        assert!(remaining.is_empty());
+        assert_eq!(market_lookups.load(Ordering::Acquire), 1);
+
+        server.abort();
     }
 }

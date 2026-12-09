@@ -166,7 +166,12 @@ async fn sell_from_split_signal_before_wallet_reports_converges() {
     state.configure_default_order_success().await;
     let address = start_split_venue(&state, CTF).await;
     *state.positions_response_override.lock().await = Some(json!([]));
-    let SplitTestClient { client, wallet, .. } = split_test_client(
+    let SplitTestClient {
+        client,
+        wallet,
+        submit_gate,
+        ..
+    } = split_test_client(
         CONDITION_ID,
         CTF.tokens,
         CTF.version,
@@ -174,6 +179,7 @@ async fn sell_from_split_signal_before_wallet_reports_converges() {
         None,
     )
     .await;
+    submit_gate.enable();
 
     let legs = CTF.legs();
     let order_id = ClientOrderId::from("O-SPLIT-SELL");
@@ -201,9 +207,23 @@ async fn sell_from_split_signal_before_wallet_reports_converges() {
     let drive = async {
         wait_until_async(|| async { handle.is_running() }, DEADLINE).await;
         let client = client
-            .bind_split_reconciliation(AccountId::from(harness::ACCOUNT_ID))
+            .bind_position_reconciliation(AccountId::from(harness::ACCOUNT_ID))
             .unwrap();
-        client.split_position(CONDITION_ID, dec!(10)).await.unwrap();
+        let submit = client.split_position(CONDITION_ID, dec!(10));
+        let release = async {
+            wait_until_async(|| async { submit_gate.started() == 1 }, DEADLINE).await;
+
+            for token in CTF.tokens {
+                state
+                    .conditional_balances
+                    .lock()
+                    .await
+                    .insert(token.into(), json!({"balance": "10000000"}));
+            }
+            submit_gate.release();
+        };
+        let (submitted, ()) = tokio::join!(submit, release);
+        submitted.unwrap();
 
         wait_until_async(
             || async {
@@ -215,7 +235,7 @@ async fn sell_from_split_signal_before_wallet_reports_converges() {
             DEADLINE,
         )
         .await;
-        assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [Decimal::ZERO; 2]);
+        assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [dec!(10); 2]);
         let mut trade = load_json("ws_user_trade_full.json");
         let match_time = get_atomic_clock_realtime().get_time_ns().as_seconds();
         trade["event_type"] = json!("trade");
@@ -342,6 +362,8 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
     let clob_trade = TradeId::from("real-clob-buy");
     let expected = if delayed_balances {
         ([dec!(2.25), dec!(2.25) + prior_no_qty], Some(dec!(37.25)))
+    } else if leg_already_aligned {
+        ([dec!(4.50), dec!(2.25)], Some(dec!(37.75)))
     } else if scenario == SplitCase::FlatNet {
         ([Decimal::ZERO; 2], Some(dec!(40)))
     } else if matches!(
@@ -363,7 +385,9 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                 [dec!(2.25), dec!(0)]
             );
         }
-        let position_client = position_client.bind_split_reconciliation(account).unwrap();
+        let position_client = position_client
+            .bind_position_reconciliation(account)
+            .unwrap();
         let buy_match_time = get_atomic_clock_realtime().get_time_ns().as_seconds();
         let condition = if market.version == "v2" {
             market.condition.strip_suffix("00").unwrap()
@@ -376,20 +400,39 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
 
             if scenario == SplitCase::DelayedSubmissionResponse {
                 set_split_visible(&state, market).await;
+                wait_for_wallet_reads(&state, 2).await;
                 wait_until_async(
-                    || async { wallet_in_cache(&cache.borrow(), legs) == expected },
+                    || async { wallet_in_cache(&cache.borrow(), legs).1 == Some(dec!(37.75)) },
                     DEADLINE,
                 )
                 .await;
+                assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [Decimal::ZERO; 2]);
                 assert!(observations.lock().unwrap().is_empty());
+            } else if delayed_balances {
+                // On-chain split updates CLOB conditional balances after /balance-allowance/update,
+                // while Data API /v2/positions rows and prices remain delayed.
+                let post_split_cond = if leg_already_open {
+                    [2_250_000_u64, 3_250_000]
+                } else {
+                    [2_250_000_u64, 2_250_000]
+                };
+
+                for (token, raw) in market.tokens.into_iter().zip(post_split_cond) {
+                    state
+                        .conditional_balances
+                        .lock()
+                        .await
+                        .insert(token.into(), json!({"balance": raw.to_string()}));
+                }
             } else if scenario == SplitCase::Immediate {
-                set_split_visible(&state, market).await;
-                if market.version == "v2" {
+                if leg_already_aligned {
+                    set_wallet_balances(&state, market, [4_500_000, 2_250_000], 37_750_000).await;
                     let mut positions = state.positions_response_override.lock().await;
                     let rows = positions.as_mut().unwrap().as_array_mut().unwrap();
-                    for row in rows {
-                        row["current_size"] = json!("2.2499");
-                    }
+                    rows[0]["current_size"] = json!("4.4999");
+                    rows[1]["current_size"] = json!("2.2499");
+                } else {
+                    set_split_visible(&state, market).await;
                 }
             } else if scenario == SplitCase::FillDuringReconciliation {
                 set_split_visible(&state, market).await;
@@ -431,8 +474,8 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
         }
 
         if delayed_balances {
-            // CLOB still serves the pre-split balances and the second leg has no new cost.
-            // The callback must already have the exact split delta and the local debit.
+            // CLOB still serves the pre-split balances, so the adapter projects the split deltas
+            // and local debit synchronously before emitting the completion signal.
             wait_until_async(
                 || async { !observations.lock().unwrap().is_empty() },
                 DEADLINE,
@@ -444,7 +487,7 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                     panic!("expected one confirmation before any split balance is visible");
                 };
                 assert_eq!(observation.available, dec!(37.75));
-                assert_eq!(observation.sizes, [Decimal::ZERO, prior_no_qty]);
+                assert_eq!(observation.sizes, [dec!(2.25), dec!(2.25) + prior_no_qty]);
             }
 
             if market.version == "v1" {
@@ -458,7 +501,7 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                 .await;
                 assert_eq!(
                     wallet_in_cache(&cache.borrow(), legs).0,
-                    [Decimal::ZERO, prior_no_qty]
+                    [dec!(2.25), dec!(2.25) + prior_no_qty]
                 );
                 wait_until_async(
                     || async {
@@ -471,13 +514,12 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                 .await;
                 assert_eq!(observations.lock().unwrap().len(), 1);
 
-                // Distinct costs detect hard-coded synthetic prices on recovery.
                 set_wallet_balances(&state, market, [2_250_000; 2], 40_000_000).await;
                 *state.balance_response.lock().await = json!({});
                 *state.positions_response_override.lock().await = Some(json!([]));
                 wait_for_wallet_reads(&state, 5).await;
                 assert_eq!(observations.lock().unwrap().len(), 1);
-                assert_eq!(wallet_in_cache(&cache.borrow(), legs).0[1], Decimal::ZERO);
+                assert_eq!(wallet_in_cache(&cache.borrow(), legs).0[1], dec!(2.25));
 
                 let conditional = state
                     .conditional_balances
@@ -487,7 +529,7 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                     .unwrap();
                 let updates_before_refresh = state.balance_updates.lock().await.len();
 
-                // The CLOB total can converge while the position still lacks an opening price.
+                // The CLOB total can converge while the Data API position row is still absent
                 *state.balance_response.lock().await = json!({"balance": "37250000"});
                 wait_for_wallet_reads(&state, 2).await;
                 wait_until_async(
@@ -508,14 +550,15 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                     .lock()
                     .await
                     .insert(market.tokens[1].into(), conditional);
-                assert_eq!(wallet_in_cache(&cache.borrow(), legs).0[1], Decimal::ZERO);
+                assert_eq!(wallet_in_cache(&cache.borrow(), legs).0[1], dec!(2.25));
                 wait_for_wallet_reads(&state, 2).await;
                 assert_eq!(observations.lock().unwrap().len(), 1);
-                assert!(
+                assert_eq!(
                     cache
                         .borrow()
                         .positions_open(None, Some(&legs[1]), None, Some(&account), None)
-                        .is_empty()
+                        .len(),
+                    1
                 );
                 set_wallet_balances_with_prices(
                     &state,
@@ -526,6 +569,8 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                 )
                 .await;
             } else {
+                let expected_v2_no_avg = (prior_no_qty * dec!(0.36) + dec!(2.25) * dec!(0.50))
+                    / (prior_no_qty + dec!(2.25));
                 set_wallet_balances_with_prices(
                     &state,
                     market,
@@ -536,14 +581,17 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                 .await;
                 wait_for_wallet_reads(&state, 3).await;
                 assert_eq!(observations.lock().unwrap().len(), 1);
-                assert_eq!(wallet_in_cache(&cache.borrow(), legs).0[1], prior_no_qty);
+                assert_eq!(
+                    wallet_in_cache(&cache.borrow(), legs).0[1],
+                    dec!(2.25) + prior_no_qty
+                );
                 {
                     let cache = cache.borrow();
                     let positions =
                         cache.positions_open(None, Some(&legs[1]), None, Some(&account), None);
                     assert_eq!(positions.len(), 1);
-                    assert_eq!(positions[0].avg_px_open, dec!(0.36));
-                    assert_eq!(positions[0].trade_ids().len(), 1);
+                    assert_eq!(positions[0].avg_px_open, expected_v2_no_avg);
+                    assert_eq!(positions[0].trade_ids().len(), 2);
                 }
                 set_wallet_balances_with_prices(
                     &state,
@@ -564,13 +612,19 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
             *state.balance_response.lock().await = json!({"balance": "40000000"});
         } else if scenario == SplitCase::FillDuringReconciliation {
             wait_until_async(
+                || async { !observations.lock().unwrap().is_empty() },
+                DEADLINE,
+            )
+            .await;
+            // A new CLOB buy lands in wallet balances and triggers fill collection
+            set_wallet_balances(&state, market, [3_250_000, 2_250_000], 37_250_000).await;
+            wait_until_async(
                 || async { state.trades_request_gate.started() == 1 },
                 DEADLINE,
             )
             .await;
             // The trade occurred before the query window closed but only becomes visible now.
             publish_clob_buy(&state, &wallet, clob_trade, buy_match_time).await;
-            set_wallet_balances(&state, market, [3_250_000, 2_250_000], 37_250_000).await;
             state.trades_request_gate.disable();
             state.trades_request_gate.release();
         }
@@ -587,9 +641,14 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
         if delayed_balances {
             wait_for_wallet_reads(&state, 2).await;
             assert_eq!(observations.lock().unwrap().len(), 1);
+            let expected_no_avg = if leg_already_open {
+                (prior_no_qty * dec!(0.36) + dec!(2.25) * dec!(0.50)) / (prior_no_qty + dec!(2.25))
+            } else {
+                dec!(0.50)
+            };
             let cache = cache.borrow();
 
-            for (leg, avg) in legs.into_iter().zip([dec!(0.37), dec!(0.63)]) {
+            for (leg, avg) in legs.into_iter().zip([dec!(0.50), expected_no_avg]) {
                 let positions = cache.positions_open(None, Some(&leg), None, Some(&account), None);
                 assert_eq!(positions.len(), 1);
                 assert_eq!(positions[0].avg_px_open, avg);
@@ -614,6 +673,13 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                     .get("token_id")
                     .is_none_or(|token| market.tokens.contains(&token.as_str()))
             }));
+        } else if scenario == SplitCase::Immediate
+            || scenario == SplitCase::DelayedSubmissionResponse
+        {
+            // Allow periodic cycles to clear the local debit overlay and confirm no double-counting.
+            wait_for_wallet_reads(&state, 2).await;
+            assert_eq!(wallet_in_cache(&cache.borrow(), legs), expected);
+            assert_eq!(observations.lock().unwrap().len(), 1);
         }
         handle.stop();
     };
@@ -634,14 +700,6 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
             || (request["method"] == "eth_call" && request["params"][1] == "latest")
     }));
     let updates = state.balance_updates.lock().await;
-    for token in market.tokens {
-        assert!(updates.iter().any(|query| {
-            query
-                .get("asset_type")
-                .is_some_and(|value| value == market.asset_type)
-                && query.get("token_id").is_some_and(|value| value == token)
-        }));
-    }
     let collateral_updates = updates
         .iter()
         .filter(|query| {
@@ -656,7 +714,19 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
             collateral_updates, 0,
             "missing-ID convergence must use the ordinary collateral GET",
         );
+        assert!(
+            updates.is_empty(),
+            "abandoned unconfirmed split must not trigger conditional balance updates",
+        );
     } else {
+        for token in market.tokens {
+            assert!(updates.iter().any(|query| {
+                query
+                    .get("asset_type")
+                    .is_some_and(|value| value == market.asset_type)
+                    && query.get("token_id").is_some_and(|value| value == token)
+            }));
+        }
         assert!(collateral_updates > 0);
     }
     let observations = observations.lock().unwrap();
@@ -672,6 +742,7 @@ async fn split_aligns_node_cache(#[case] market: SplitMarket, #[case] scenario: 
                 usize::from(scenario != SplitCase::FlatNet)
                     + usize::from(real_fill_expected)
                     + usize::from(leg_already_open && leg == legs[1])
+                    + usize::from(leg_already_aligned && leg == legs[0])
             );
         }
         let [observation] = observations.as_slice() else {
@@ -822,22 +893,18 @@ async fn slow_split_submission_keeps_polling_while_positions_reconcile() {
 
     let drive = async {
         wait_until_async(|| async { handle.state() == NodeState::Running }, DEADLINE).await;
-        let client = client.bind_split_reconciliation(account).unwrap();
+        let client = client.bind_position_reconciliation(account).unwrap();
         let submit = client.split_position(CTF.condition, dec!(2.25));
         let advance = async {
             wait_until_async(|| async { submit_gate.started() == 1 }, DEADLINE).await;
             let waiting_for_submit = tokio::time::Instant::now();
             set_split_visible(&state, CTF).await;
-            wait_until_async(
-                || async {
-                    wallet_in_cache(&cache.borrow(), legs) == ([dec!(2.25); 2], Some(dec!(37.75)))
-                },
-                Duration::from_millis(1_500),
-            )
-            .await;
+            wait_for_wallet_reads(&state, 2).await;
+            assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [Decimal::ZERO; 2]);
             assert!(observations.lock().unwrap().is_empty());
             assert!(polls.lock().await.is_empty());
             tokio::time::sleep_until(waiting_for_submit + Duration::from_millis(2_100)).await;
+            assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [Decimal::ZERO; 2]);
             let release = Instant::now();
             submit_gate.release();
             wait_until_async(
@@ -852,6 +919,13 @@ async fn slow_split_submission_keeps_polling_while_positions_reconcile() {
         };
         let (transaction, ()) = tokio::join!(submit, advance);
         assert_eq!(transaction.unwrap().transaction_id(), "tx-1");
+        wait_until_async(
+            || async {
+                wallet_in_cache(&cache.borrow(), legs) == ([dec!(2.25); 2], Some(dec!(37.75)))
+            },
+            DEADLINE,
+        )
+        .await;
         wait_for_wallet_reads(&state, 2).await;
         assert_eq!(polls.lock().await.len(), 4);
         assert_eq!(observations.lock().unwrap().len(), 1);
@@ -909,7 +983,7 @@ async fn pending_split_hands_off_to_periodic_check(#[case] terminal_state: &str)
     let clob_trade = TradeId::from("clob-buy-during-relayer-outage");
     let drive = async {
         wait_until_async(|| async { handle.state() == NodeState::Running }, DEADLINE).await;
-        let client = client.bind_split_reconciliation(account).unwrap();
+        let client = client.bind_position_reconciliation(account).unwrap();
         let started = Instant::now();
         let transaction = client
             .split_position(CONDITION_ID, dec!(2.25))
@@ -918,13 +992,13 @@ async fn pending_split_hands_off_to_periodic_check(#[case] terminal_state: &str)
         assert_eq!(transaction.transaction_id(), "tx-1");
         set_split_visible(&state, CTF).await;
 
+        wait_for_wallet_reads(&state, 2).await;
         wait_until_async(
-            || async {
-                wallet_in_cache(&cache.borrow(), legs) == ([dec!(2.25); 2], Some(dec!(37.75)))
-            },
-            Duration::from_millis(1_500),
+            || async { wallet_in_cache(&cache.borrow(), legs).1 == Some(dec!(37.75)) },
+            DEADLINE,
         )
         .await;
+        assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [Decimal::ZERO; 2]);
         assert!(observations.lock().unwrap().is_empty());
         wait_until_async(
             || async { polls.lock().await.len() >= 20 },
@@ -955,23 +1029,9 @@ async fn pending_split_hands_off_to_periodic_check(#[case] terminal_state: &str)
             DEADLINE,
         )
         .await;
+        assert_eq!(wallet_in_cache(&cache.borrow(), legs).0, [Decimal::ZERO; 2]);
 
         if terminal_state == "STATE_FAILED" {
-            let snapshot_second = {
-                let cache = cache.borrow();
-                let positions =
-                    cache.positions_open(None, Some(&legs[0]), None, Some(&account), None);
-                positions[0].ts_last.as_seconds()
-            };
-            // The CLOB trade timestamp is in seconds, so the later fill must clear the
-            // earlier snapshot timestamp at that precision.
-            wait_until_async(
-                || async {
-                    get_atomic_clock_realtime().get_time_ns().as_seconds() > snapshot_second
-                },
-                DEADLINE,
-            )
-            .await;
             poll_statuses
                 .lock()
                 .await
@@ -987,6 +1047,11 @@ async fn pending_split_hands_off_to_periodic_check(#[case] terminal_state: &str)
                 DEADLINE,
             )
             .await;
+            assert_eq!(
+                wallet_in_cache(&cache.borrow(), legs).0,
+                [Decimal::ONE, Decimal::ZERO],
+                "real CLOB fill must apply immediately while synthetic reconciliation is paused",
+            );
             assert!(!poll_statuses.lock().await.is_empty());
             poll_statuses.lock().await.clear();
         }
@@ -995,6 +1060,16 @@ async fn pending_split_hands_off_to_periodic_check(#[case] terminal_state: &str)
             "transaction_hash": SPLIT_TRANSACTION_HASH,
         }));
         wait_until_async(|| async { poll_pages.lock().await.is_empty() }, DEADLINE).await;
+        let expected_final = if terminal_state == "STATE_CONFIRMED" {
+            ([dec!(2.25); 2], Some(dec!(37.75)))
+        } else {
+            ([dec!(3.25), dec!(2.25)], Some(dec!(37.25)))
+        };
+        wait_until_async(
+            || async { wallet_in_cache(&cache.borrow(), legs) == expected_final },
+            DEADLINE,
+        )
+        .await;
         let terminal_poll_count = polls.lock().await.len();
         wait_for_wallet_reads(&state, 3).await;
         assert_eq!(polls.lock().await.len(), terminal_poll_count);
@@ -1065,7 +1140,10 @@ async fn split_during_fill_collection_invalidates_the_position_snapshot() {
     let legs = CTF.legs();
     let drive = async {
         wait_until_async(|| async { handle.state() == NodeState::Running }, DEADLINE).await;
-        let client = fixture.client.bind_split_reconciliation(account).unwrap();
+        let client = fixture
+            .client
+            .bind_position_reconciliation(account)
+            .unwrap();
         state.trades_request_gate.enable();
         set_wallet_balances(&state, CTF, [1_000_000, 0], 40_000_000).await;
         wait_until_async(
@@ -1125,7 +1203,10 @@ async fn stopped_execution_client_rejects_a_split_still_in_preflight() {
     fixture.rpc_code_gate.enable();
     let submit = async {
         wait_until_async(|| async { handle.state() == NodeState::Running }, DEADLINE).await;
-        let client = fixture.client.bind_split_reconciliation(account).unwrap();
+        let client = fixture
+            .client
+            .bind_position_reconciliation(account)
+            .unwrap();
         client.split_position(CTF.condition, dec!(2.25)).await
     };
     let stop = async {
@@ -1169,7 +1250,10 @@ async fn split_ending_during_wallet_collection_preserves_the_real_fill() {
     let trade = TradeId::from("clob-buy-during-wallet-collection");
     let drive = async {
         wait_until_async(|| async { handle.state() == NodeState::Running }, DEADLINE).await;
-        let client = fixture.client.bind_split_reconciliation(account).unwrap();
+        let client = fixture
+            .client
+            .bind_position_reconciliation(account)
+            .unwrap();
         let submit = client.split_position(CTF.condition, dec!(2.25));
         let update = async {
             wait_until_async(|| async { fixture.submit_gate.started() == 1 }, DEADLINE).await;
@@ -1399,7 +1483,7 @@ fn split_node_builder(
     let mut execution = execution_config(address);
     execution.signature_type = PolymarketSignatureType::Poly1271;
     execution.funder = Some(wallet);
-    execution.split_reconciliation_enabled = true;
+    execution.position_reconciliation_enabled = true;
     let instrument_config = PolymarketInstrumentProviderConfig {
         load_ids: Some(market.legs().to_vec()),
         ..Default::default()

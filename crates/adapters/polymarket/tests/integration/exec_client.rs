@@ -7720,7 +7720,7 @@ async fn test_split_position_reports_filter_fallback_legs_by_report_scope(
         }
         .to_string(),
     );
-    config.split_reconciliation_enabled = true;
+    config.position_reconciliation_enabled = true;
     config.instrument_config = Some(PolymarketInstrumentProviderConfig {
         load_ids: Some(vec![if explicit_target {
             InstrumentId::from(OTHER_INSTRUMENT_ID)

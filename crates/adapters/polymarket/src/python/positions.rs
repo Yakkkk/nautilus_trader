@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-/// Terminal result of a Polymarket split, merge, or redeem operation.
+/// Terminal result of a Polymarket split, merge, convert, or redeem operation.
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionOutcome",
@@ -156,7 +156,7 @@ impl From<PolymarketPositionTransaction> for PyPolymarketPositionTransaction {
     }
 }
 
-/// Deposit Wallet client for split, merge, and redeem position operations.
+/// Deposit Wallet client for split, merge, convert, and redeem position operations.
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionClient"
@@ -244,13 +244,13 @@ impl PyPolymarketPositionClient {
         })
     }
 
-    /// Binds this client to the matching split-enabled execution account.
-    fn bind_split_reconciliation(&mut self, account_id: AccountId) -> PyResult<()> {
+    /// Binds this client to the matching position-reconciliation-enabled execution account.
+    fn bind_position_reconciliation(&mut self, account_id: AccountId) -> PyResult<()> {
         let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
-            to_pyvalue_err("cannot bind split reconciliation while the client is in use")
+            to_pyvalue_err("cannot bind position reconciliation while the client is in use")
         })?;
         inner
-            .bind_split_reconciliation_in_place(account_id)
+            .bind_position_reconciliation_in_place(account_id)
             .map_err(to_pyvalue_err)
     }
 
@@ -309,6 +309,25 @@ impl PyPolymarketPositionClient {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let tx = inner
                 .merge_positions(&condition_id, amount)
+                .await
+                .map_err(to_pyvalue_err)?;
+            Ok(PyPolymarketPositionTransaction::from(tx))
+        })
+    }
+
+    /// Converts `amount` shares of `No` positions across one or more negative-risk conditions in
+    /// the same event into complementary `Yes` shares and `(k - 1) * amount` pUSD.
+    fn convert_positions<'py>(
+        &self,
+        py: Python<'py>,
+        condition_ids: Vec<String>,
+        #[pyo3(from_py_with = extract_amount)] amount: Decimal,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let condition_ids = condition_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let tx = inner
+                .convert_positions(&condition_ids, amount)
                 .await
                 .map_err(to_pyvalue_err)?;
             Ok(PyPolymarketPositionTransaction::from(tx))
@@ -389,6 +408,7 @@ mod tests {
     #[rstest]
     #[case("split_position")]
     #[case("merge_positions")]
+    #[case("convert_positions")]
     #[case("redeem_position")]
     fn test_position_amount_rejects_rounding(#[case] method: &str) {
         Python::initialize();
@@ -424,11 +444,19 @@ mod tests {
                 .call1(("1.00000000000000000000000000001",))
                 .unwrap();
             let args = PyDict::new(py);
-            args.set_item(
-                "condition_id",
-                "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            )
-            .unwrap();
+            if method == "convert_positions" {
+                args.set_item(
+                    "condition_ids",
+                    vec!["0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+                )
+                .unwrap();
+            } else {
+                args.set_item(
+                    "condition_id",
+                    "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                )
+                .unwrap();
+            }
             args.set_item("amount", amount).unwrap();
             if method == "redeem_position" {
                 args.set_item("outcome_index", 1).unwrap();

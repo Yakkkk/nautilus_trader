@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Deposit Wallet split, merge, and redeem operations for Polymarket positions.
+//! Deposit Wallet split, merge, convert, and redeem operations for Polymarket positions.
 
 pub mod amounts;
 pub mod calldata;
@@ -26,7 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, U256};
+use ahash::AHashSet;
+use alloy_primitives::{Address, B256, FixedBytes, U256};
 use nautilus_core::time::{AtomicTime, get_atomic_clock_realtime};
 use nautilus_model::identifiers::AccountId;
 use nautilus_network::websocket::proxy::ProxyUrl;
@@ -36,9 +37,10 @@ use rust_decimal::Decimal;
 use self::{
     amounts::pusd_to_base_units,
     calldata::{
-        PositionCall, encode_approval, encode_merge_positions, encode_merge_positions_v2,
+        PositionCall, encode_approval, encode_convert_position_v2, encode_convert_positions,
+        encode_horizontal_merge_v2, encode_merge_positions, encode_merge_positions_v2,
         encode_redeem_position_v2, encode_redeem_positions, encode_split_position,
-        encode_split_position_v2, parse_condition_id_v2,
+        encode_split_position_v2, parse_condition_id_v2, parse_v2_neg_risk_condition,
     },
 };
 use crate::{
@@ -48,8 +50,11 @@ use crate::{
         parse::{validate_data_market_version, validate_outcome_ids, validate_outcomes},
     },
     execution::{
+        position_reconciliation::{
+            ConvertGroup, ConvertRequest, PositionOperationGuard, PositionOperationRequest,
+            PositionReconciliation, SplitRequest, TrackedPositionLeg,
+        },
         reconciliation::instrument_id_from_market_token,
-        split_reconciliation::{SplitLeg, SplitOperationGuard, SplitReconciliation, SplitRequest},
     },
     http::{
         clob::PolymarketClobPublicClient,
@@ -156,7 +161,7 @@ impl PolymarketPositionTransaction {
     }
 }
 
-/// Deposit Wallet client for split, merge, and redeem position operations.
+/// Deposit Wallet client for split, merge, convert, and redeem position operations.
 #[derive(Debug)]
 pub struct PolymarketPositionClient {
     signer: OrderSigner,
@@ -169,7 +174,7 @@ pub struct PolymarketPositionClient {
     poll_interval: Duration,
     wallet: wallet::WalletVerifier,
     submission: Arc<WalletSubmissionState>,
-    split_reconciliation: Option<Weak<SplitReconciliation>>,
+    position_reconciliation: Option<Weak<PositionReconciliation>>,
 }
 
 impl PolymarketPositionClient {
@@ -220,7 +225,7 @@ impl PolymarketPositionClient {
             poll_interval: Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
             wallet,
             submission: wallet_submission(deposit_wallet),
-            split_reconciliation: None,
+            position_reconciliation: None,
         })
     }
 
@@ -257,25 +262,26 @@ impl PolymarketPositionClient {
         self
     }
 
-    /// Binds this client to the matching split-enabled execution account.
+    /// Binds this client to the matching position-reconciliation-enabled execution account.
     ///
     /// # Errors
     ///
-    /// Returns an error if no split-enabled client is registered for this Deposit Wallet or the
-    /// configured account does not match.
-    pub fn bind_split_reconciliation(mut self, account_id: AccountId) -> Result<Self> {
-        self.bind_split_reconciliation_in_place(account_id)?;
+    /// Returns an error if no position-reconciliation-enabled client is registered for this
+    /// Deposit Wallet or the configured account does not match.
+    pub fn bind_position_reconciliation(mut self, account_id: AccountId) -> Result<Self> {
+        self.bind_position_reconciliation_in_place(account_id)?;
         Ok(self)
     }
 
-    pub(crate) fn bind_split_reconciliation_in_place(
+    pub(crate) fn bind_position_reconciliation_in_place(
         &mut self,
         account_id: AccountId,
     ) -> Result<()> {
-        let state = crate::execution::split_reconciliation::bind(self.deposit_wallet, account_id)
-            .map_err(|e| Error::bad_request(e.to_string()))?;
+        let state =
+            crate::execution::position_reconciliation::bind(self.deposit_wallet, account_id)
+                .map_err(|e| Error::bad_request(e.to_string()))?;
         state.set_relayer(self.relayer.clone());
-        self.split_reconciliation = Some(Arc::downgrade(&state));
+        self.position_reconciliation = Some(Arc::downgrade(&state));
         Ok(())
     }
 
@@ -292,24 +298,24 @@ impl PolymarketPositionClient {
     ) -> Result<PolymarketPositionTransaction> {
         let base_amount = pusd_to_base_units(amount)?;
         let market = self.market(condition_id).await?;
-        let split = self
-            .split_reconciliation
+        let reconciliation = self
+            .position_reconciliation
             .as_ref()
             .map(|weak| {
                 weak.upgrade().ok_or_else(|| {
-                    Error::exchange("split reconciliation binding is no longer active")
+                    Error::exchange("position reconciliation binding is no longer active")
                 })
             })
             .transpose()?;
-        let split_operation = if split.is_some() {
+        let split_operation = if reconciliation.is_some() {
             let legs = market
-                .split_legs()
+                .condition_legs()
                 .map_err(|e| Error::bad_request(e.to_string()))?;
-            Some(SplitRequest {
+            Some(PositionOperationRequest::Split(SplitRequest {
                 condition_id: market.condition_id().to_string(),
                 legs,
                 amount,
-            })
+            }))
         } else {
             None
         };
@@ -330,12 +336,281 @@ impl PolymarketPositionClient {
             .submit_calls_inner(
                 std::slice::from_ref(&call),
                 "Split position",
-                split.as_ref().zip(split_operation),
+                reconciliation.as_ref().zip(split_operation),
             )
             .await?;
 
         if let Some(operation) = operation.as_mut() {
-            operation.finish(result.transaction_id(), &result.state);
+            operation
+                .finish(result.transaction_id(), &result.state)
+                .await;
+        }
+
+        Ok(result)
+    }
+
+    /// Converts `amount` shares of `No` positions across one or more negative-risk conditions in
+    /// the same event into complementary `Yes` shares and `(k - 1) * amount` pUSD.
+    ///
+    /// For Protocol V2 with `k >= 2` conditions, packs `k` `Router.convert` calls followed by one
+    /// `Router.horizontalMerge` call in a single Deposit Wallet batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `condition_ids` is empty, `amount` is nonpositive or inexact, markets
+    /// mix protocols, are not negative-risk, belong to different events, have duplicate conditions
+    /// or indices, have missing/empty outcome tokens (such as inactive V1 `"Other"` or placeholder
+    /// markets), V2 Router permissions or balances fail, or Relayer submission is rejected or
+    /// ambiguous.
+    pub async fn convert_positions(
+        &self,
+        condition_ids: &[&str],
+        amount: Decimal,
+    ) -> Result<PolymarketPositionTransaction> {
+        if condition_ids.is_empty() {
+            return Err(Error::bad_request(
+                "convert_positions requires at least one condition",
+            ));
+        }
+
+        let base_amount = pusd_to_base_units(amount)?;
+        let extra_sets = condition_ids.len() - 1;
+        let pusd_credit = amount
+            .checked_mul(Decimal::from(extra_sets))
+            .ok_or_else(|| Error::bad_request("convert_positions pUSD credit overflow"))?;
+
+        let reconciliation = self
+            .position_reconciliation
+            .as_ref()
+            .map(|weak| {
+                weak.upgrade().ok_or_else(|| {
+                    Error::exchange("position reconciliation binding is no longer active")
+                })
+            })
+            .transpose()?;
+
+        let mut markets = Vec::with_capacity(condition_ids.len());
+        for condition_id in condition_ids {
+            markets.push(self.market(condition_id).await?);
+        }
+
+        let (calls, convert_request) = match &markets[0] {
+            PositionMarket::Ctf { .. } => {
+                let mut expected_neg_risk_market_id: Option<B256> = None;
+                let mut seen_conditions = AHashSet::with_capacity(markets.len());
+                let mut seen_indices = AHashSet::with_capacity(markets.len());
+                let mut index_set = U256::ZERO;
+                let mut burned_legs = Vec::with_capacity(markets.len());
+
+                for market in markets {
+                    let PositionMarket::Ctf {
+                        neg_risk,
+                        neg_risk_market_id,
+                        question_id,
+                        tokens,
+                        outcomes,
+                        condition_id,
+                    } = market
+                    else {
+                        return Err(Error::bad_request(
+                            "convert_positions cannot mix v1 CTF and V2 markets",
+                        ));
+                    };
+
+                    if !neg_risk {
+                        return Err(Error::bad_request(
+                            "convert_positions requires negative-risk markets",
+                        ));
+                    }
+
+                    validate_outcome_ids(&tokens)
+                        .and_then(|()| validate_outcomes(&outcomes))
+                        .map_err(|e| Error::bad_request(e.to_string()))?;
+                    let no_token_id = extract_v1_no_token(&tokens, &outcomes)?;
+
+                    let condition_bytes = parse_bytes32(&condition_id, "condition_id")?;
+                    if !seen_conditions.insert(condition_bytes) {
+                        return Err(Error::bad_request(
+                            "convert_positions cannot include duplicate conditions",
+                        ));
+                    }
+
+                    let nrm_str = neg_risk_market_id
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            Error::bad_request(format!(
+                                "market metadata for {condition_id} is missing neg_risk_market_id"
+                            ))
+                        })?;
+                    let nrm_bytes = parse_bytes32(nrm_str, "neg_risk_market_id")?;
+                    if nrm_bytes[31] != 0 {
+                        return Err(Error::bad_request(
+                            "V1 neg_risk_market_id must have a zero final byte",
+                        ));
+                    }
+
+                    match expected_neg_risk_market_id {
+                        Some(expected) if expected != nrm_bytes => {
+                            return Err(Error::bad_request(
+                                "convert_positions requires all V1 conditions to share the same neg_risk_market_id",
+                            ));
+                        }
+                        None => expected_neg_risk_market_id = Some(nrm_bytes),
+                        _ => {}
+                    }
+
+                    let qid_str = question_id
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            Error::bad_request(format!(
+                                "market metadata for {condition_id} is missing question_id"
+                            ))
+                        })?;
+                    let qid_bytes = parse_bytes32(qid_str, "question_id")?;
+                    if qid_bytes[..31] != nrm_bytes[..31] {
+                        return Err(Error::bad_request(
+                            "V1 question_id prefix does not match neg_risk_market_id",
+                        ));
+                    }
+
+                    let question_index = qid_bytes[31];
+                    if !seen_indices.insert(question_index) {
+                        return Err(Error::bad_request(
+                            "convert_positions cannot include duplicate question indices",
+                        ));
+                    }
+
+                    index_set |= U256::from(1_u8) << usize::from(question_index);
+                    burned_legs.push(TrackedPositionLeg {
+                        instrument_id: instrument_id_from_market_token(&condition_id, &no_token_id),
+                        token_id: no_token_id,
+                        asset_type: AssetType::Conditional,
+                    });
+                }
+
+                let neg_risk_market_id = expected_neg_risk_market_id.ok_or_else(|| {
+                    Error::bad_request("convert_positions requires at least one condition")
+                })?;
+                let calls = vec![encode_convert_positions(
+                    &format!("{neg_risk_market_id:#x}"),
+                    index_set,
+                    amount,
+                )?];
+                let request = ConvertRequest {
+                    group: ConvertGroup::V1 {
+                        neg_risk_market_id,
+                        burned_conditions: seen_conditions,
+                    },
+                    burned_legs,
+                    amount,
+                    pusd_credit,
+                };
+                (calls, request)
+            }
+            PositionMarket::V2 { .. } => {
+                let mut expected_event_id: Option<FixedBytes<29>> = None;
+                let mut seen_conditions = AHashSet::with_capacity(markets.len());
+                let mut seen_indices = AHashSet::with_capacity(markets.len());
+                let mut no_position_ids = Vec::with_capacity(markets.len());
+                let mut burned_legs = Vec::with_capacity(markets.len());
+                let mut calls = Vec::with_capacity(markets.len() + usize::from(extra_sets > 0));
+
+                for market in markets {
+                    let PositionMarket::V2 {
+                        position_ids,
+                        condition_id,
+                        ..
+                    } = market
+                    else {
+                        return Err(Error::bad_request(
+                            "convert_positions cannot mix v1 CTF and V2 markets",
+                        ));
+                    };
+
+                    let parsed = parse_v2_neg_risk_condition(&condition_id)?;
+                    if parsed.is_synthetic_other() {
+                        return Err(Error::bad_request(
+                            "convert_positions does not support V2 synthetic Other conditions",
+                        ));
+                    }
+
+                    match expected_event_id {
+                        Some(expected) if expected != parsed.event_id => {
+                            return Err(Error::bad_request(
+                                "convert_positions requires all V2 conditions to share the same event_id",
+                            ));
+                        }
+                        None => expected_event_id = Some(parsed.event_id),
+                        _ => {}
+                    }
+
+                    if !seen_conditions.insert(parsed.condition_id) {
+                        return Err(Error::bad_request(
+                            "convert_positions cannot include duplicate conditions",
+                        ));
+                    }
+
+                    if !seen_indices.insert(parsed.condition_index) {
+                        return Err(Error::bad_request(
+                            "convert_positions cannot include duplicate condition indices",
+                        ));
+                    }
+
+                    let no_position_id = position_ids[1];
+                    no_position_ids.push(no_position_id);
+                    let no_token_id = no_position_id.to_string();
+                    burned_legs.push(TrackedPositionLeg {
+                        instrument_id: instrument_id_from_market_token(&condition_id, &no_token_id),
+                        token_id: no_token_id,
+                        asset_type: AssetType::ConditionalV2,
+                    });
+                    calls.push(encode_convert_position_v2(&condition_id, amount)?);
+                }
+
+                let event_id = expected_event_id.ok_or_else(|| {
+                    Error::bad_request("convert_positions requires at least one condition")
+                })?;
+
+                if extra_sets > 0 {
+                    let merge_base_amount = base_amount
+                        .checked_mul(U256::from(extra_sets))
+                        .ok_or_else(|| Error::bad_request("V2 horizontalMerge amount overflow"))?;
+                    calls.push(encode_horizontal_merge_v2(event_id, merge_base_amount)?);
+                }
+
+                self.wallet
+                    .verify_v2_positions(self.deposit_wallet, &no_position_ids, base_amount)
+                    .await?;
+
+                let request = ConvertRequest {
+                    group: ConvertGroup::V2 {
+                        event_id,
+                        burned_conditions: seen_conditions,
+                    },
+                    burned_legs,
+                    amount,
+                    pusd_credit,
+                };
+                (calls, request)
+            }
+        };
+
+        let (result, mut operation) = self
+            .submit_calls_inner(
+                &calls,
+                "Convert positions",
+                reconciliation
+                    .as_ref()
+                    .map(|state| (state, PositionOperationRequest::Convert(convert_request))),
+            )
+            .await?;
+
+        if let Some(operation) = operation.as_mut() {
+            operation
+                .finish(result.transaction_id(), &result.state)
+                .await;
         }
 
         Ok(result)
@@ -512,10 +787,17 @@ impl PolymarketPositionClient {
 
             return Ok(PositionMarket::Ctf {
                 neg_risk,
+                neg_risk_market_id: market.neg_risk_market_id.clone(),
+                question_id: market.question_id.clone(),
                 tokens: market
                     .tokens
                     .iter()
                     .map(|token| token.token_id.clone())
+                    .collect(),
+                outcomes: market
+                    .tokens
+                    .iter()
+                    .map(|token| token.outcome.clone())
                     .collect(),
                 condition_id: market.condition_id.clone(),
             });
@@ -586,8 +868,11 @@ impl PolymarketPositionClient {
         &self,
         calls: &[PositionCall],
         metadata: &str,
-        operation: Option<(&Arc<SplitReconciliation>, SplitRequest)>,
-    ) -> Result<(PolymarketPositionTransaction, Option<SplitOperationGuard>)> {
+        operation: Option<(&Arc<PositionReconciliation>, PositionOperationRequest)>,
+    ) -> Result<(
+        PolymarketPositionTransaction,
+        Option<PositionOperationGuard>,
+    )> {
         let mut submission = self.submission.lock().await;
         if let Some(previous) = submission.as_ref() {
             let Some(transaction_id) = previous.transaction_id.as_deref() else {
@@ -636,8 +921,8 @@ impl PolymarketPositionClient {
             &wallet_calls,
         )?;
         let operation = operation
-            .map(|(split, request)| {
-                split
+            .map(|(reconciliation, request)| {
+                reconciliation
                     .begin_operation(request)
                     .map_err(|e| Error::exchange(e.to_string()))
             })
@@ -697,7 +982,10 @@ impl PolymarketPositionClient {
 enum PositionMarket {
     Ctf {
         neg_risk: bool,
+        neg_risk_market_id: Option<String>,
+        question_id: Option<String>,
         tokens: Vec<String>,
+        outcomes: Vec<String>,
         condition_id: String,
     },
     V2 {
@@ -714,7 +1002,7 @@ impl PositionMarket {
         }
     }
 
-    fn split_legs(&self) -> anyhow::Result<Vec<SplitLeg>> {
+    fn condition_legs(&self) -> anyhow::Result<Vec<TrackedPositionLeg>> {
         let (tokens, asset_type, condition_id) = match self {
             Self::Ctf {
                 tokens,
@@ -729,21 +1017,38 @@ impl PositionMarket {
         };
         anyhow::ensure!(
             tokens.len() == 2,
-            "split reconciliation requires exactly two outcome tokens"
+            "position reconciliation requires exactly two outcome tokens"
         );
-        anyhow::ensure!(
-            tokens[0] != tokens[1],
-            "split reconciliation requires distinct outcome tokens"
-        );
+        validate_outcome_ids(tokens)?;
 
         Ok(tokens
             .iter()
-            .map(|token| SplitLeg {
+            .map(|token| TrackedPositionLeg {
                 instrument_id: instrument_id_from_market_token(condition_id, token),
                 token_id: token.clone(),
                 asset_type,
             })
             .collect())
+    }
+}
+
+fn extract_v1_no_token(tokens: &[String], outcomes: &[String]) -> Result<String> {
+    let mut yes_found = false;
+    let mut no_token = None;
+
+    for (token_id, outcome) in tokens.iter().zip(outcomes.iter()) {
+        if outcome.eq_ignore_ascii_case("yes") {
+            yes_found = true;
+        } else if outcome.eq_ignore_ascii_case("no") {
+            no_token = Some(token_id.clone());
+        }
+    }
+
+    match (yes_found, no_token) {
+        (true, Some(token_id)) => Ok(token_id),
+        _ => Err(Error::bad_request(
+            "V1 convert_positions requires binary Yes/No outcomes",
+        )),
     }
 }
 

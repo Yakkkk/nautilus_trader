@@ -4105,11 +4105,12 @@ impl ExecutionEngine {
             return position_id;
         }
 
+        let strategy_filter = (!fill.strategy_id.is_external()).then_some(StrategyId::external());
         let mut candidates = cache
             .positions_open(
                 None,
                 Some(&fill.instrument_id),
-                Some(&StrategyId::external()),
+                strategy_filter.as_ref(),
                 Some(&fill.account_id),
                 None,
             )
@@ -6560,5 +6561,121 @@ mod tests {
             .currency(fill.currency)
             .liquidity_side(fill.liquidity_side)
             .build()
+    }
+
+    #[rstest]
+    fn test_external_reduce_only_sell_fill_closes_strategy_netting_position() {
+        let (mut engine, instrument, _) = nack_engine();
+        let account_id = AccountId::from("SIM-001");
+        let strategy_id = StrategyId::from("STRAT-001");
+
+        // Open a strategy-owned Netting long position of 100
+        let buy_order = OrderTestBuilder::new(OrderType::Limit)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-STRAT-BUY"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100))
+            .price(Price::from("1.00000"))
+            .build();
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache
+                .add_order(buy_order.clone(), None, None, false)
+                .unwrap();
+            let submitted = TestOrderEventStubs::submitted(&buy_order, account_id);
+            cache.update_order(&submitted).unwrap();
+            let accepted = TestOrderEventStubs::accepted(
+                &buy_order,
+                account_id,
+                VenueOrderId::from("V-STRAT-BUY"),
+            );
+            cache.update_order(&accepted).unwrap();
+        }
+        let open_fill = OrderFilledSpec::builder()
+            .strategy_id(strategy_id)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-STRAT-BUY"))
+            .venue_order_id(VenueOrderId::from("V-STRAT-BUY"))
+            .account_id(account_id)
+            .trade_id(TradeId::from("T-OPEN-1"))
+            .order_side(OrderSide::Buy)
+            .order_type(OrderType::Limit)
+            .last_qty(Quantity::from(100))
+            .last_px(Price::from("1.00000"))
+            .currency(instrument.quote_currency())
+            .liquidity_side(LiquiditySide::Taker)
+            .build();
+        engine.handle_event(&OrderEventAny::Filled(open_fill));
+
+        let strategy_pos_id = netting_position_id(instrument.id(), strategy_id);
+        assert!(
+            engine
+                .cache
+                .borrow()
+                .position_ref(&strategy_pos_id)
+                .is_some_and(|p| p.is_open() && p.quantity == Quantity::from(100))
+        );
+
+        // Non-external strategy reduce-only fill must NOT cross into STRAT-001's position
+        let other_strategy = StrategyId::from("STRAT-002");
+        let other_sell = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(other_strategy)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-OTHER-SELL"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(100))
+            .reduce_only(true)
+            .build();
+        let other_fill = OrderFilledSpec::builder()
+            .strategy_id(other_strategy)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-OTHER-SELL"))
+            .venue_order_id(VenueOrderId::from("V-OTHER-SELL"))
+            .account_id(account_id)
+            .trade_id(TradeId::from("T-OTHER-1"))
+            .order_side(OrderSide::Sell)
+            .order_type(OrderType::Market)
+            .last_qty(Quantity::from(100))
+            .last_px(Price::from("1.00000"))
+            .currency(instrument.quote_currency())
+            .liquidity_side(LiquiditySide::Taker)
+            .build();
+        assert_eq!(
+            engine.determine_netting_position_id(&other_fill, Some(&other_sell)),
+            netting_position_id(instrument.id(), other_strategy),
+        );
+
+        // Unclaimed EXTERNAL reduce-only Sell FillReport closes STRAT-001's unique open Netting long
+        let external_close = FillReport::new(
+            account_id,
+            instrument.id(),
+            VenueOrderId::from("V-EXT-CLOSE"),
+            TradeId::from("T-EXT-CLOSE"),
+            OrderSide::Sell,
+            Quantity::from(100),
+            Price::from("1.00000"),
+            Money::zero(instrument.quote_currency()),
+            LiquiditySide::NoLiquiditySide,
+            None,
+            None,
+            UnixNanos::from(10),
+            UnixNanos::from(10),
+            None,
+        );
+        engine.reconcile_fill_report(&external_close);
+
+        let cache = engine.cache.borrow();
+        assert!(
+            cache
+                .positions_open(None, Some(&instrument.id()), None, Some(&account_id), None)
+                .is_empty(),
+            "unclaimed external reduce-only sell must close the strategy-owned long without opening an external short"
+        );
+        assert!(
+            cache
+                .position_ref(&strategy_pos_id)
+                .is_some_and(|p| p.is_closed())
+        );
     }
 }

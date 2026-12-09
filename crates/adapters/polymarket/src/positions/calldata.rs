@@ -34,6 +34,8 @@ sol! {
     function split(bytes31 conditionId, uint256 amount);
     function merge(bytes31 conditionId, uint256 amount);
     function redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount);
+    function convert(bytes29 eventId, uint16 conditionIndex, uint256 amount);
+    function horizontalMerge(bytes29 eventId, uint256 amount);
 
     function splitPosition(
         address collateralToken,
@@ -56,6 +58,12 @@ sol! {
         bytes32 parentCollectionId,
         bytes32 conditionId,
         uint256[] indexSets
+    );
+
+    function convertPositions(
+        bytes32 marketId,
+        uint256 indexSet,
+        uint256 amount
     );
 }
 
@@ -184,6 +192,44 @@ pub fn encode_redeem_positions(condition_id: &str, neg_risk: bool) -> Result<Pos
     })
 }
 
+/// Encodes a V1 `convertPositions` call for a negative-risk market.
+///
+/// # Errors
+///
+/// Returns an error if `neg_risk_market_id` is not a 32-byte hex value with a zero final byte,
+/// `index_set` is zero, or `amount` is not an exact positive six-decimal pUSD quantity.
+pub fn encode_convert_positions(
+    neg_risk_market_id: &str,
+    index_set: U256,
+    amount: Decimal,
+) -> Result<PositionCall> {
+    let market_id = parse_bytes32(neg_risk_market_id, "neg_risk_market_id")?;
+    if market_id[31] != 0 {
+        return Err(Error::bad_request(
+            "V1 neg_risk_market_id must have a zero final byte",
+        ));
+    }
+
+    if index_set.is_zero() {
+        return Err(Error::bad_request(
+            "convertPositions requires a non-zero index_set",
+        ));
+    }
+
+    let amount = pusd_to_base_units(amount)?;
+    Ok(PositionCall {
+        target: NEG_RISK_CTF_COLLATERAL_ADAPTER,
+        data: Bytes::from(
+            convertPositionsCall {
+                marketId: market_id,
+                indexSet: index_set,
+                amount,
+            }
+            .abi_encode(),
+        ),
+    })
+}
+
 /// Encodes a V2 Router split for an exact six-decimal pUSD amount.
 ///
 /// # Errors
@@ -254,7 +300,117 @@ pub fn encode_redeem_position_v2(
     })
 }
 
-pub(super) fn parse_condition_id_v2(condition_id: &str) -> Result<FixedBytes<31>> {
+/// Parsed fields of a Protocol V2 `NegRiskModule` condition identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct V2NegRiskCondition {
+    pub(crate) condition_id: FixedBytes<31>,
+    pub(crate) event_id: FixedBytes<29>,
+    pub(crate) arity: u16,
+    pub(crate) condition_index: u16,
+}
+
+impl V2NegRiskCondition {
+    pub(crate) const fn is_synthetic_other(&self) -> bool {
+        self.condition_index == self.arity
+    }
+}
+
+/// Encodes a V2 Router `convert` call for a single negative-risk condition.
+///
+/// # Errors
+///
+/// Returns an error if the condition ID is not a valid V2 `NegRiskModule` condition, or the
+/// amount is nonpositive or inexact.
+pub fn encode_convert_position_v2(condition_id: &str, amount: Decimal) -> Result<PositionCall> {
+    let parsed = parse_v2_neg_risk_condition(condition_id)?;
+    let amount = pusd_to_base_units(amount)?;
+    Ok(PositionCall {
+        target: ROUTER,
+        data: Bytes::from(
+            convertCall {
+                eventId: parsed.event_id,
+                conditionIndex: parsed.condition_index,
+                amount,
+            }
+            .abi_encode(),
+        ),
+    })
+}
+
+/// Encodes a V2 Router `horizontalMerge` call for a negative-risk event in six-decimal base units.
+///
+/// # Errors
+///
+/// Returns an error if `event_id` is not a valid V2 `NegRiskModule` event ID or `base_amount` is
+/// zero.
+pub fn encode_horizontal_merge_v2(
+    event_id: FixedBytes<29>,
+    base_amount: U256,
+) -> Result<PositionCall> {
+    if event_id[0] != 2 {
+        return Err(Error::bad_request(
+            "V2 horizontalMerge requires a NegRiskModule event_id",
+        ));
+    }
+
+    let arity = u16::from_be_bytes([event_id[17], event_id[18]]);
+    if arity == 0 {
+        return Err(Error::bad_request(
+            "V2 NegRisk event arity must be positive",
+        ));
+    }
+
+    if base_amount.is_zero() {
+        return Err(Error::bad_request(
+            "V2 horizontalMerge requires a positive amount",
+        ));
+    }
+
+    Ok(PositionCall {
+        target: ROUTER,
+        data: Bytes::from(
+            horizontalMergeCall {
+                eventId: event_id,
+                amount: base_amount,
+            }
+            .abi_encode(),
+        ),
+    })
+}
+
+pub(crate) fn parse_v2_neg_risk_condition(condition_id: &str) -> Result<V2NegRiskCondition> {
+    let bytes = parse_condition_id_v2(condition_id)?;
+    if bytes[0] != 2 {
+        return Err(Error::bad_request(
+            "V2 convert requires a NegRiskModule condition",
+        ));
+    }
+
+    let event_id = FixedBytes::<29>::from_slice(&bytes[..29]);
+    let arity = u16::from_be_bytes([bytes[17], bytes[18]]);
+    let condition_index = u16::from_be_bytes([bytes[29], bytes[30]]);
+
+    if arity == 0 {
+        return Err(Error::bad_request(
+            "V2 NegRisk condition arity must be positive",
+        ));
+    }
+
+    if condition_index > arity {
+        return Err(Error::bad_request(
+            "V2 NegRisk condition index exceeds arity",
+        ));
+    }
+
+    Ok(V2NegRiskCondition {
+        condition_id: bytes,
+        event_id,
+        arity,
+        condition_index,
+    })
+}
+
+pub(crate) fn parse_condition_id_v2(condition_id: &str) -> Result<FixedBytes<31>> {
     let value = condition_id
         .strip_prefix("0x")
         .ok_or_else(|| Error::bad_request("V2 condition_id must be 0x-prefixed hex"))?;
@@ -465,5 +621,125 @@ mod tests {
                 .to_string(),
             "bad request: V2 outcome_index must be 0 or 1"
         );
+    }
+
+    fn v2_neg_risk_condition(arity: u16, condition_index: u16, padded: bool) -> String {
+        let mut bytes = [0x23_u8; 31];
+        bytes[0] = 2;
+        bytes[17..19].copy_from_slice(&arity.to_be_bytes());
+        bytes[29..31].copy_from_slice(&condition_index.to_be_bytes());
+        if padded {
+            format!("0x{}00", hex::encode(bytes))
+        } else {
+            format!("0x{}", hex::encode(bytes))
+        }
+    }
+
+    #[rstest]
+    fn test_encode_convert_positions_v1_fixture() {
+        let neg_risk_market_id = format!("0x{}00", "ab".repeat(31));
+        let index_set = U256::from(0b101_u8);
+        let call =
+            encode_convert_positions(&neg_risk_market_id, index_set, dec!(1.234567)).unwrap();
+        assert_eq!(call.target, NEG_RISK_CTF_COLLATERAL_ADAPTER);
+        assert_eq!(
+            &call.data[..4],
+            selector("convertPositions(bytes32,uint256,uint256)")
+        );
+        assert_eq!(&call.data[..4], [0xc6, 0x47, 0x48, 0xc4]);
+        assert_eq!(
+            hex::encode(&call.data[4..]),
+            format!("{}00{:064x}{:064x}", "ab".repeat(31), 5_u64, 1_234_567_u64)
+        );
+    }
+
+    #[rstest]
+    fn test_encode_convert_positions_v1_rejects_invalid_inputs() {
+        let non_zero_tail = format!("0x{}01", "ab".repeat(31));
+        assert!(encode_convert_positions(&non_zero_tail, U256::from(1_u8), dec!(1)).is_err());
+
+        let valid_market = format!("0x{}00", "ab".repeat(31));
+        assert!(encode_convert_positions(&valid_market, U256::ZERO, dec!(1)).is_err());
+        assert!(encode_convert_positions(&valid_market, U256::from(1_u8), dec!(0)).is_err());
+        assert!(
+            encode_convert_positions(&valid_market, U256::from(1_u8), dec!(0.0000001)).is_err()
+        );
+    }
+
+    #[rstest]
+    #[case(0, false)]
+    #[case(1, true)]
+    #[case(3, true)]
+    fn test_encode_convert_position_v2_fixture(#[case] index: u16, #[case] padded: bool) {
+        let condition_id = v2_neg_risk_condition(3, index, padded);
+        let parsed = parse_v2_neg_risk_condition(&condition_id).unwrap();
+        assert_eq!(parsed.arity, 3);
+        assert_eq!(parsed.condition_index, index);
+
+        let call = encode_convert_position_v2(&condition_id, dec!(1.234567)).unwrap();
+        assert_eq!(call.target, ROUTER);
+        assert_eq!(&call.data[..4], selector("convert(bytes29,uint16,uint256)"));
+        assert_eq!(&call.data[..4], [0x93, 0x80, 0xf1, 0xc8]);
+        assert_eq!(
+            hex::encode(&call.data[4..]),
+            format!(
+                "{}000000{:064x}{:064x}",
+                hex::encode(parsed.event_id),
+                index,
+                1_234_567_u64
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_encode_horizontal_merge_v2_fixture() {
+        let condition_id = v2_neg_risk_condition(3, 1, false);
+        let parsed = parse_v2_neg_risk_condition(&condition_id).unwrap();
+        let call = encode_horizontal_merge_v2(parsed.event_id, U256::from(2_469_134_u64)).unwrap();
+        assert_eq!(call.target, ROUTER);
+        assert_eq!(
+            &call.data[..4],
+            selector("horizontalMerge(bytes29,uint256)")
+        );
+        assert_eq!(&call.data[..4], [0x24, 0xf2, 0x49, 0x44]);
+        assert_eq!(
+            hex::encode(&call.data[4..]),
+            format!(
+                "{}000000{:064x}",
+                hex::encode(parsed.event_id),
+                2_469_134_u64
+            )
+        );
+
+        assert!(encode_horizontal_merge_v2(parsed.event_id, U256::ZERO).is_err());
+
+        let mut binary_event = parsed.event_id;
+        binary_event[0] = 1;
+        assert!(encode_horizontal_merge_v2(binary_event, U256::from(1_u8)).is_err());
+
+        let mut zero_arity_event = parsed.event_id;
+        zero_arity_event[17] = 0;
+        zero_arity_event[18] = 0;
+        assert!(encode_horizontal_merge_v2(zero_arity_event, U256::from(1_u8)).is_err());
+    }
+
+    #[rstest]
+    fn test_encode_convert_v2_rejects_invalid_conditions() {
+        // BinaryModule (0x01)
+        let binary = format!("0x01{}", "23".repeat(30));
+        assert!(encode_convert_position_v2(&binary, dec!(1)).is_err());
+
+        // Zero arity
+        let zero_arity = v2_neg_risk_condition(0, 0, false);
+        assert!(encode_convert_position_v2(&zero_arity, dec!(1)).is_err());
+
+        // conditionIndex > arity
+        let out_of_range = v2_neg_risk_condition(3, 4, true);
+        assert!(encode_convert_position_v2(&out_of_range, dec!(1)).is_err());
+
+        // Non-zero 32nd byte padding
+        let mut bad_padding = v2_neg_risk_condition(3, 1, false);
+        bad_padding.push_str("01");
+        assert!(encode_convert_position_v2(&bad_padding, dec!(1)).is_err());
     }
 }

@@ -1013,7 +1013,7 @@ mod tests {
             false,
         );
         locks
-            .apply_split_debit(Money::from("10 pUSD"), |_| Ok(()))
+            .apply_position_debit(Money::from("10 pUSD"), |_| Ok(()))
             .unwrap()
             .expect("the local collateral total is available");
         let locks = Mutex::new(locks);
