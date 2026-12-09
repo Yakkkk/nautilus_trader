@@ -46,11 +46,11 @@ use serde_json::json;
 use ustr::Ustr;
 
 use super::{
-    CachedPositionSnapshot, ConvertGroup, ConvertRequest, LegRole, OperationPhase,
+    CachedPositionSnapshot, ConvertGroup, ConvertRequest, LegRole, MergeRequest, OperationPhase,
     PositionOperationRequest, PositionReconciliation, ReconciliationInner, SplitRequest,
     TrackedLeg, TrackedOperation, TrackedPositionLeg,
     effects::{
-        CONVERT_SIGNAL_NAME, OperationEffect, SPLIT_SIGNAL_NAME, SignalPayload,
+        CONVERT_SIGNAL_NAME, MERGE_SIGNAL_NAME, OperationEffect, SPLIT_SIGNAL_NAME, SignalPayload,
         position_operation_trade_id,
     },
     neg_risk::discover_convert_minted_legs,
@@ -1888,4 +1888,573 @@ fn test_discover_convert_minted_legs_skips_v2_synthetic_other() {
 
     assert_eq!(minted.len(), 1);
     assert!(minted[0].instrument_id.to_string().starts_with(&cid1));
+}
+
+#[rstest::rstest]
+#[case::full(dec!(10), 40_000_000, Decimal::ZERO)]
+#[case::partial(dec!(6), 36_000_000, dec!(4))]
+#[tokio::test]
+async fn test_merge_projects_burn_fills_at_half_dollar_and_refreshes_collateral(
+    #[case] merge_amount: Decimal,
+    #[case] post_merge_collateral_raw: u64,
+    #[case] expected_remaining: Decimal,
+) {
+    let account_id = AccountId::from("POLYMARKET-001");
+    let cid = format!("0x{}", "cc".repeat(32));
+    let yes_id = InstrumentId::from(format!("{cid}-101.POLYMARKET").as_str());
+    let no_id = InstrumentId::from(format!("{cid}-102.POLYMARKET").as_str());
+    let legs = vec![
+        TrackedPositionLeg {
+            instrument_id: yes_id,
+            token_id: "101".to_string(),
+            asset_type: AssetType::Conditional,
+        },
+        TrackedPositionLeg {
+            instrument_id: no_id,
+            token_id: "102".to_string(),
+            asset_type: AssetType::Conditional,
+        },
+    ];
+
+    let token_instruments = Arc::new(AtomicMap::new());
+
+    for (token, outcome) in [("101", "Yes"), ("102", "No")] {
+        let mut bo = binary_option();
+        bo.id = InstrumentId::from(format!("{cid}-{token}.POLYMARKET").as_str());
+        bo.raw_symbol = Symbol::from(token);
+        bo.outcome = Some(Ustr::from(outcome));
+        token_instruments.insert(Ustr::from(token), InstrumentAny::BinaryOption(bo));
+    }
+
+    let recorded_updates = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let router =
+        Router::new()
+            .route(
+                "/balance-allowance/update",
+                get({
+                    let recorded_updates = Arc::clone(&recorded_updates);
+                    move |Query(params): Query<HashMap<String, String>>| {
+                        let recorded_updates = Arc::clone(&recorded_updates);
+                        async move {
+                            recorded_updates.lock().push(params);
+                            (StatusCode::OK, Json(json!({}))).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/balance-allowance",
+                get(move || async move {
+                    Json(json!({"balance": post_merge_collateral_raw.to_string()}))
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::runtime::Handle::current()
+        .spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let credential =
+        Credential::new("test-key".into(), "dGVzdA==".into(), "test-pass".into()).unwrap();
+    let http_client = PolymarketClobHttpClient::new(
+        credential,
+        "0x1111111111111111111111111111111111111111".to_string(),
+        Some(format!("http://{addr}")),
+        5,
+    )
+    .unwrap();
+
+    let settlement = Arc::new(SettlementRegistry::new(account_id));
+    let collateral = Arc::new(Mutex::new(CollateralLocks::new(true)));
+    {
+        let mut locks = collateral.lock();
+        let ticket = locks.begin_refresh(&settlement);
+        locks
+            .apply_refresh(ticket, Money::from("30 pUSD"), UnixNanos::from(1_u64))
+            .unwrap();
+    }
+
+    let mut emitter = ExecutionEventEmitter::new(
+        get_atomic_clock_realtime(),
+        TraderId::from("TRADER-001"),
+        account_id,
+        AccountType::Cash,
+        Some(Currency::pUSD()),
+    );
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    emitter.set_sender(sender);
+
+    let state = Arc::new(PositionReconciliation {
+        account_id,
+        deposit_wallet: Address::ZERO,
+        inner: Mutex::new(ReconciliationInner {
+            active: true,
+            ..ReconciliationInner::default()
+        }),
+        relayer: Mutex::new(None),
+        http_client: Some(http_client),
+        signature_type: PolymarketSignatureType::Poly1271,
+        token_instruments,
+        load_ids: None,
+        cached_positions: Mutex::new(AHashMap::from([
+            (
+                yes_id,
+                CachedPositionSnapshot {
+                    quantity: dec!(10),
+                    avg_px_open: Some(dec!(0.42)),
+                },
+            ),
+            (
+                no_id,
+                CachedPositionSnapshot {
+                    quantity: dec!(10),
+                    avg_px_open: Some(dec!(0.48)),
+                },
+            ),
+        ])),
+        collateral_locks: Arc::clone(&collateral),
+        settlement: Arc::clone(&settlement),
+        emitter,
+    });
+
+    let mut guard = state
+        .begin_operation(PositionOperationRequest::Merge(MergeRequest {
+            condition_id: cid.clone(),
+            legs,
+            amount: merge_amount,
+        }))
+        .unwrap();
+
+    guard
+        .finish("tx-merge-1", &RelayerTransactionState::Confirmed)
+        .await;
+
+    {
+        let inner = state.inner.lock();
+        assert_eq!(inner.operations[&1].phase, OperationPhase::Completed);
+        assert!(inner.completed_transactions.contains("tx-merge-1"));
+    }
+
+    let updates = recorded_updates.lock().clone();
+    assert!(updates.iter().any(|q| {
+        q.get("asset_type").map(String::as_str) == Some("CONDITIONAL")
+            && q.get("token_id").map(String::as_str) == Some("101")
+    }));
+    assert!(updates.iter().any(|q| {
+        q.get("asset_type").map(String::as_str) == Some("CONDITIONAL")
+            && q.get("token_id").map(String::as_str) == Some("102")
+    }));
+    assert!(
+        updates
+            .iter()
+            .any(|q| q.get("asset_type").map(String::as_str) == Some("COLLATERAL"))
+    );
+
+    let mut order_log = Vec::new();
+    let mut account_total = None;
+    let mut fills = Vec::new();
+    let mut signal_payload = None;
+
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ExecutionEvent::Account(acc) => {
+                order_log.push("account");
+                account_total = Some(acc.balances[0].total.as_decimal());
+            }
+            ExecutionEvent::Report(ExecutionReport::Fill(report)) => {
+                order_log.push("fill");
+                fills.push(*report);
+            }
+            ExecutionEvent::Data(data) => {
+                order_log.push("signal");
+                let signal = data
+                    .data
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<Signal>()
+                    .expect("expected merge completion signal");
+                assert_eq!(signal.name.as_str(), MERGE_SIGNAL_NAME);
+                signal_payload =
+                    Some(serde_json::from_str::<serde_json::Value>(&signal.value).unwrap());
+            }
+            _ => panic!("unexpected merge application event"),
+        }
+    }
+
+    assert_eq!(order_log, vec!["account", "fill", "fill", "signal"]);
+    assert_eq!(
+        account_total,
+        Some(Decimal::from(post_merge_collateral_raw) / dec!(1_000_000))
+    );
+
+    assert_eq!(fills.len(), 2);
+    for (fill, leg_id) in fills.iter().zip([yes_id, no_id]) {
+        assert_eq!(fill.instrument_id, leg_id);
+        assert_eq!(fill.order_side, OrderSide::Sell);
+        assert_eq!(fill.last_qty.as_decimal(), merge_amount);
+        assert_eq!(fill.last_px.as_decimal(), dec!(0.50));
+        assert_eq!(
+            fill.trade_id,
+            position_operation_trade_id(account_id, "tx-merge-1", leg_id, OrderSide::Sell)
+        );
+    }
+
+    let payload = signal_payload.expect("expected merge signal payload");
+    assert_eq!(payload["account_id"], account_id.to_string());
+    assert_eq!(payload["condition_id"], cid);
+    assert_eq!(payload["transaction_id"], "tx-merge-1");
+    assert_eq!(payload["pusd_delta"], merge_amount.to_string());
+    assert_eq!(
+        payload["legs"],
+        json!([
+            {
+                "instrument_id": yes_id.to_string(),
+                "quantity_delta": (-merge_amount).to_string(),
+            },
+            {
+                "instrument_id": no_id.to_string(),
+                "quantity_delta": (-merge_amount).to_string(),
+            },
+        ])
+    );
+
+    let cached = state.cached_positions.lock();
+
+    if expected_remaining.is_zero() {
+        assert!(cached.is_empty());
+    } else {
+        assert_eq!(
+            cached[&yes_id],
+            CachedPositionSnapshot {
+                quantity: expected_remaining,
+                avg_px_open: Some(dec!(0.42)),
+            }
+        );
+        assert_eq!(
+            cached[&no_id],
+            CachedPositionSnapshot {
+                quantity: expected_remaining,
+                avg_px_open: Some(dec!(0.48)),
+            }
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_merge_clamps_burn_fills_when_cached_quantity_is_partial_or_absent() {
+    let account_id = AccountId::from("POLYMARKET-001");
+    let cid = format!("0x{}", "dd".repeat(32));
+    let yes_id = InstrumentId::from(format!("{cid}-201.POLYMARKET").as_str());
+    let no_id = InstrumentId::from(format!("{cid}-202.POLYMARKET").as_str());
+    let legs = vec![
+        TrackedPositionLeg {
+            instrument_id: yes_id,
+            token_id: "201".to_string(),
+            asset_type: AssetType::Conditional,
+        },
+        TrackedPositionLeg {
+            instrument_id: no_id,
+            token_id: "202".to_string(),
+            asset_type: AssetType::Conditional,
+        },
+    ];
+
+    let token_instruments = Arc::new(AtomicMap::new());
+
+    for (token, outcome) in [("201", "Yes"), ("202", "No")] {
+        let mut bo = binary_option();
+        bo.id = InstrumentId::from(format!("{cid}-{token}.POLYMARKET").as_str());
+        bo.raw_symbol = Symbol::from(token);
+        bo.outcome = Some(Ustr::from(outcome));
+        token_instruments.insert(Ustr::from(token), InstrumentAny::BinaryOption(bo));
+    }
+
+    let settlement = Arc::new(SettlementRegistry::new(account_id));
+    let collateral = Arc::new(Mutex::new(CollateralLocks::default()));
+    let mut emitter = ExecutionEventEmitter::new(
+        get_atomic_clock_realtime(),
+        TraderId::from("TRADER-001"),
+        account_id,
+        AccountType::Cash,
+        Some(Currency::pUSD()),
+    );
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    emitter.set_sender(sender);
+
+    // YES has 4 shares cached (< merge amount 10); NO is absent (0 cached)
+    let state = Arc::new(PositionReconciliation {
+        account_id,
+        deposit_wallet: Address::ZERO,
+        inner: Mutex::new(ReconciliationInner {
+            active: true,
+            ..ReconciliationInner::default()
+        }),
+        relayer: Mutex::new(None),
+        http_client: None,
+        signature_type: PolymarketSignatureType::Poly1271,
+        token_instruments,
+        load_ids: None,
+        cached_positions: Mutex::new(AHashMap::from([(
+            yes_id,
+            CachedPositionSnapshot {
+                quantity: dec!(4),
+                avg_px_open: Some(dec!(0.42)),
+            },
+        )])),
+        collateral_locks: collateral,
+        settlement,
+        emitter,
+    });
+
+    let mut guard = state
+        .begin_operation(PositionOperationRequest::Merge(MergeRequest {
+            condition_id: cid,
+            legs,
+            amount: dec!(10),
+        }))
+        .unwrap();
+
+    guard
+        .finish("tx-merge-clamp", &RelayerTransactionState::Confirmed)
+        .await;
+
+    let mut fills = Vec::new();
+    let mut signal_payload = None;
+
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ExecutionEvent::Report(ExecutionReport::Fill(report)) => {
+                assert!(signal_payload.is_none());
+                fills.push(*report);
+            }
+            ExecutionEvent::Data(data) => {
+                let signal = data
+                    .data
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<Signal>()
+                    .expect("expected merge completion signal");
+                assert_eq!(signal.name.as_str(), MERGE_SIGNAL_NAME);
+                signal_payload =
+                    Some(serde_json::from_str::<serde_json::Value>(&signal.value).unwrap());
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].instrument_id, yes_id);
+    assert_eq!(fills[0].order_side, OrderSide::Sell);
+    assert_eq!(fills[0].last_qty.as_decimal(), dec!(4));
+    assert_eq!(fills[0].last_px.as_decimal(), dec!(0.50));
+
+    let payload = signal_payload.expect("expected merge signal payload");
+    assert_eq!(payload["pusd_delta"], "10");
+    assert_eq!(
+        payload["legs"],
+        json!([
+            {"instrument_id": yes_id.to_string(), "quantity_delta": "-10"},
+            {"instrument_id": no_id.to_string(), "quantity_delta": "-10"},
+        ])
+    );
+    assert!(state.cached_positions.lock().is_empty());
+}
+
+#[tokio::test]
+async fn test_merge_defers_signal_when_clob_refresh_fails_until_periodic_retry() {
+    let fail_updates = Arc::new(AtomicBool::new(true));
+    let router = Router::new()
+        .route(
+            "/balance-allowance/update",
+            get({
+                let fail = Arc::clone(&fail_updates);
+                move || {
+                    let fail = Arc::clone(&fail);
+                    async move {
+                        if fail.load(Ordering::Acquire) {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({"error": "busy"})),
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, Json(json!({}))).into_response()
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/balance-allowance",
+            get(|| async { Json(json!({"balance": "40000000"})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::runtime::Handle::current()
+        .spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let account_id = AccountId::from("POLYMARKET-001");
+    let cid = format!("0x{}", "ee".repeat(32));
+    let yes_id = InstrumentId::from(format!("{cid}-301.POLYMARKET").as_str());
+    let no_id = InstrumentId::from(format!("{cid}-302.POLYMARKET").as_str());
+    let legs = vec![
+        TrackedPositionLeg {
+            instrument_id: yes_id,
+            token_id: "301".to_string(),
+            asset_type: AssetType::Conditional,
+        },
+        TrackedPositionLeg {
+            instrument_id: no_id,
+            token_id: "302".to_string(),
+            asset_type: AssetType::Conditional,
+        },
+    ];
+
+    let token_instruments = Arc::new(AtomicMap::new());
+
+    for (token, outcome) in [("301", "Yes"), ("302", "No")] {
+        let mut bo = binary_option();
+        bo.id = InstrumentId::from(format!("{cid}-{token}.POLYMARKET").as_str());
+        bo.raw_symbol = Symbol::from(token);
+        bo.outcome = Some(Ustr::from(outcome));
+        token_instruments.insert(Ustr::from(token), InstrumentAny::BinaryOption(bo));
+    }
+
+    let credential =
+        Credential::new("test-key".into(), "dGVzdA==".into(), "test-pass".into()).unwrap();
+    let http_client = PolymarketClobHttpClient::new(
+        credential,
+        "0x1111111111111111111111111111111111111111".to_string(),
+        Some(format!("http://{addr}")),
+        5,
+    )
+    .unwrap();
+
+    let settlement = Arc::new(SettlementRegistry::new(account_id));
+    let collateral = Arc::new(Mutex::new(CollateralLocks::new(true)));
+    {
+        let mut locks = collateral.lock();
+        let ticket = locks.begin_refresh(&settlement);
+        locks
+            .apply_refresh(ticket, Money::from("30 pUSD"), UnixNanos::from(1_u64))
+            .unwrap();
+    }
+
+    let mut emitter = ExecutionEventEmitter::new(
+        get_atomic_clock_realtime(),
+        TraderId::from("TRADER-001"),
+        account_id,
+        AccountType::Cash,
+        Some(Currency::pUSD()),
+    );
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    emitter.set_sender(sender);
+
+    let state = Arc::new(PositionReconciliation {
+        account_id,
+        deposit_wallet: Address::ZERO,
+        inner: Mutex::new(ReconciliationInner {
+            active: true,
+            ..ReconciliationInner::default()
+        }),
+        relayer: Mutex::new(None),
+        http_client: Some(http_client),
+        signature_type: PolymarketSignatureType::Poly1271,
+        token_instruments,
+        load_ids: None,
+        cached_positions: Mutex::new(AHashMap::from([
+            (
+                yes_id,
+                CachedPositionSnapshot {
+                    quantity: dec!(10),
+                    avg_px_open: Some(dec!(0.42)),
+                },
+            ),
+            (
+                no_id,
+                CachedPositionSnapshot {
+                    quantity: dec!(10),
+                    avg_px_open: Some(dec!(0.48)),
+                },
+            ),
+        ])),
+        collateral_locks: Arc::clone(&collateral),
+        settlement: Arc::clone(&settlement),
+        emitter,
+    });
+
+    let mut guard = state
+        .begin_operation(PositionOperationRequest::Merge(MergeRequest {
+            condition_id: cid,
+            legs,
+            amount: dec!(10),
+        }))
+        .unwrap();
+
+    // Confirm while CLOB /balance-allowance/update fails -> stays Confirmed with zero events
+    guard
+        .finish("tx-merge-retry", &RelayerTransactionState::Confirmed)
+        .await;
+    assert_eq!(
+        state.inner.lock().operations[&1].phase,
+        OperationPhase::Confirmed
+    );
+    assert!(state.inner.lock().completed_transactions.is_empty());
+    assert!(events.try_recv().is_err());
+
+    // Restore CLOB updates -> periodic begin_report retries and completes once
+    fail_updates.store(false, Ordering::Release);
+    let gate = state.begin_report(UUID4::new()).await;
+    assert_eq!(
+        state.inner.lock().operations[&1].phase,
+        OperationPhase::Completed
+    );
+    assert_eq!(gate.legs.len(), 2);
+    assert!(
+        state
+            .inner
+            .lock()
+            .completed_transactions
+            .contains("tx-merge-retry")
+    );
+
+    let mut account_states = 0;
+    let mut fills = 0;
+    let mut signals = 0;
+
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ExecutionEvent::Account(acc) => {
+                assert_eq!(acc.balances[0].total, Money::from("40 pUSD"));
+                account_states += 1;
+            }
+            ExecutionEvent::Report(ExecutionReport::Fill(report)) => {
+                assert_eq!(report.order_side, OrderSide::Sell);
+                assert_eq!(report.last_px.as_decimal(), dec!(0.50));
+                fills += 1;
+            }
+            ExecutionEvent::Data(data) => {
+                let signal = data
+                    .data
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<Signal>()
+                    .expect("expected merge completion signal");
+                assert_eq!(signal.name.as_str(), MERGE_SIGNAL_NAME);
+                signals += 1;
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+
+    assert_eq!(account_states, 1);
+    assert_eq!(fills, 2);
+    assert_eq!(signals, 1);
+
+    // Subsequent begin_report must not duplicate events
+    state.begin_report(UUID4::new()).await;
+    assert!(events.try_recv().is_err());
+
+    server.abort();
 }

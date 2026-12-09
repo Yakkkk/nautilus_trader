@@ -679,7 +679,7 @@ Call `wait()` once to poll until a `PolymarketPositionOutcome` is available.
 A second `wait()` on the same Python handle raises. The
 handle retains its `transaction_id` after waiting starts, including after cancellation or an error.
 
-### Reconcile splits and converts in a live node
+### Reconcile splits, merges, and converts in a live node
 
 Enable `position_reconciliation_enabled` on the Polymarket execution client for the Owner account.
 Configure a positive `position_check_interval_secs` and enable `generate_missing_orders` on the
@@ -688,11 +688,13 @@ After building the node, bind the position client to the execution account's `Ac
 `bind_position_reconciliation`. Both clients must use the same Deposit Wallet. In Rust the binding
 method returns the bound client. In Python it updates the client in place.
 
-Subscribe to `polymarket_split_complete` to read split deltas or `polymarket_convert_complete` to
-read conversion deltas in `on_signal`:
+Subscribe to `polymarket_split_complete` to read split deltas, `polymarket_merge_complete` to read
+merge deltas, or `polymarket_convert_complete` to read conversion deltas in `on_signal`:
 
 - `polymarket_split_complete`: JSON object with `account_id`, `condition_id`, `transaction_id`,
   `legs` (each with `instrument_id` and positive `quantity_delta`), and negative `pusd_delta`.
+- `polymarket_merge_complete`: JSON object with `account_id`, `condition_id`, `transaction_id`,
+  `legs` (each with `instrument_id` and negative `quantity_delta`), and positive `pusd_delta`.
 - `polymarket_convert_complete`: JSON object with `account_id`, `group_id` (`neg_risk_market_id`
   for `v1` or `0x`-prefixed 29-byte `event_id` for `v2`), `transaction_id`, `burned_legs` (each
   with `instrument_id` and negative `quantity_delta`), `minted_legs` (loaded in-scope complementary
@@ -700,23 +702,24 @@ read conversion deltas in `on_signal`:
   (`(k - 1) * amount`, `"0"` for single-condition converts). All quantities and amounts are exact
   decimal strings.
 
-Before emitting either completion signal (and before applying a local split debit), the execution
+Before emitting any completion signal (and before applying a local split debit), the execution
 client refreshes the CLOB balance-allowance cache (`GET /balance-allowance/update`) in parallel
-for all in-scope tracked conditional legs (plus `COLLATERAL` when `pusd_delta > 0` for
-multi-condition converts, `k >= 2`) and projects the confirmed share deltas into `Cache` positions
-via deterministic UUID-v5 synthetic `FillReport`s enqueued strictly before the completion signal.
-Splits open minted legs at `0.5` (preserving `0.5 + 0.5 = 1.0` pUSD cost basis), while conversions
-close or reduce burned `No` legs at their cached `avg_px_open` (falling back to `0.5` when absent)
-and open minted complementary `Yes` legs at the conserved residual cost basis
+for all in-scope tracked conditional legs (plus `COLLATERAL` when `pusd_delta > 0`, for merges and
+multi-condition converts with `k >= 2`) and projects the confirmed share deltas into `Cache`
+positions via deterministic UUID-v5 synthetic `FillReport`s enqueued strictly before the completion
+signal. Splits open minted legs at `0.5` (preserving `0.5 + 0.5 = 1.0` pUSD cost basis), merges
+close or reduce `Yes` and `No` legs at `0.5`, and conversions close or reduce burned `No` legs at
+their cached `avg_px_open` (falling back to `0.5` when absent) and open minted complementary `Yes`
+legs at the conserved residual cost basis
 `(sum(burned_avg_px) - pusd_credit_per_share) / minted_count` clamped to the instrument tick range.
-For multi-condition converts (`k >= 2`, `pusd_delta > 0`), after the parallel update wave the client
-reads the updated CLOB collateral balance and publishes `AccountState` strictly before emitting
-the projected fills and `polymarket_convert_complete` so released pUSD is never double-credited.
-As a result, both `cache.account(...)` and `cache.positions_open(...)` immediately reflect the
-post-operation balances and positions inside `on_signal`, even when Polymarket Data API
-`/v2/positions` has not yet indexed the newly minted shares. If any pre-signal refresh request fails
-or times out, the operation remains confirmed without updating positions or emitting the signal and
-is retried on the next periodic position check cycle.
+For merges and multi-condition converts (`k >= 2`, `pusd_delta > 0`), after the parallel update
+wave the client reads the updated CLOB collateral balance and publishes `AccountState` strictly
+before emitting the projected fills and `polymarket_merge_complete` or `polymarket_convert_complete`
+so released pUSD is never double-credited. As a result, both `cache.account(...)` and
+`cache.positions_open(...)` immediately reflect the post-operation balances and positions inside
+`on_signal`, even when Polymarket Data API `/v2/positions` has not yet indexed the updated shares.
+If any pre-signal refresh request fails or times out, the operation remains confirmed without
+updating positions or emitting the signal and is retried on the next periodic position check cycle.
 
 Each signal fires at most once per confirmed transaction ID in the process. For splits, the node
 conservatively subtracts the exact submitted split amount from the current local pUSD total before

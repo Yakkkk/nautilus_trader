@@ -697,7 +697,7 @@ pub struct PolymarketExecutionClientConfig {
     /// Selects owner or delegated session signing.
     #[builder(default)]
     pub signer_type: PolymarketSignerType,
-    /// Enables wallet balance reconciliation for Deposit Wallet position operations (split and convert).
+    /// Enables wallet balance reconciliation for Deposit Wallet position operations (split, merge, and convert).
     #[builder(default)]
     pub position_reconciliation_enabled: bool,
     pub base_url_http: Option<String>,

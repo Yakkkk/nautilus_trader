@@ -51,8 +51,8 @@ use crate::{
     },
     execution::{
         position_reconciliation::{
-            ConvertGroup, ConvertRequest, PositionOperationGuard, PositionOperationRequest,
-            PositionReconciliation, SplitRequest, TrackedPositionLeg,
+            ConvertGroup, ConvertRequest, MergeRequest, PositionOperationGuard,
+            PositionOperationRequest, PositionReconciliation, SplitRequest, TrackedPositionLeg,
         },
         reconciliation::instrument_id_from_market_token,
     },
@@ -285,6 +285,17 @@ impl PolymarketPositionClient {
         Ok(())
     }
 
+    fn active_position_reconciliation(&self) -> Result<Option<Arc<PositionReconciliation>>> {
+        self.position_reconciliation
+            .as_ref()
+            .map(|weak| {
+                weak.upgrade().ok_or_else(|| {
+                    Error::exchange("position reconciliation binding is no longer active")
+                })
+            })
+            .transpose()
+    }
+
     /// Splits `amount` pUSD into a complete set of outcome tokens.
     ///
     /// # Errors
@@ -298,15 +309,7 @@ impl PolymarketPositionClient {
     ) -> Result<PolymarketPositionTransaction> {
         let base_amount = pusd_to_base_units(amount)?;
         let market = self.market(condition_id).await?;
-        let reconciliation = self
-            .position_reconciliation
-            .as_ref()
-            .map(|weak| {
-                weak.upgrade().ok_or_else(|| {
-                    Error::exchange("position reconciliation binding is no longer active")
-                })
-            })
-            .transpose()?;
+        let reconciliation = self.active_position_reconciliation()?;
         let split_operation = if reconciliation.is_some() {
             let legs = market
                 .condition_legs()
@@ -379,15 +382,7 @@ impl PolymarketPositionClient {
             .checked_mul(Decimal::from(extra_sets))
             .ok_or_else(|| Error::bad_request("convert_positions pUSD credit overflow"))?;
 
-        let reconciliation = self
-            .position_reconciliation
-            .as_ref()
-            .map(|weak| {
-                weak.upgrade().ok_or_else(|| {
-                    Error::exchange("position reconciliation binding is no longer active")
-                })
-            })
-            .transpose()?;
+        let reconciliation = self.active_position_reconciliation()?;
 
         let mut markets = Vec::with_capacity(condition_ids.len());
         for condition_id in condition_ids {
@@ -628,8 +623,21 @@ impl PolymarketPositionClient {
         amount: Decimal,
     ) -> Result<PolymarketPositionTransaction> {
         let base_amount = pusd_to_base_units(amount)?;
-
-        let call = match self.market(condition_id).await? {
+        let market = self.market(condition_id).await?;
+        let reconciliation = self.active_position_reconciliation()?;
+        let merge_operation = if reconciliation.is_some() {
+            let legs = market
+                .condition_legs()
+                .map_err(|e| Error::bad_request(e.to_string()))?;
+            Some(PositionOperationRequest::Merge(MergeRequest {
+                condition_id: market.condition_id().to_string(),
+                legs,
+                amount,
+            }))
+        } else {
+            None
+        };
+        let call = match market {
             PositionMarket::Ctf { neg_risk, .. } => {
                 encode_merge_positions(condition_id, amount, neg_risk)?
             }
@@ -642,7 +650,21 @@ impl PolymarketPositionClient {
             }
         };
 
-        self.submit_call(call, "Merge positions").await
+        let (result, mut operation) = self
+            .submit_calls_inner(
+                std::slice::from_ref(&call),
+                "Merge positions",
+                reconciliation.as_ref().zip(merge_operation),
+            )
+            .await?;
+
+        if let Some(operation) = operation.as_mut() {
+            operation
+                .finish(result.transaction_id(), &result.state)
+                .await;
+        }
+
+        Ok(result)
     }
 
     /// Redeems both CTF binary outcome balances for a resolved market.

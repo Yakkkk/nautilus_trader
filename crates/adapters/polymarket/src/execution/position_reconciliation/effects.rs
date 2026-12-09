@@ -52,6 +52,7 @@ use crate::{
 };
 
 pub(super) const SPLIT_SIGNAL_NAME: &str = "polymarket_split_complete";
+pub(super) const MERGE_SIGNAL_NAME: &str = "polymarket_merge_complete";
 pub(super) const CONVERT_SIGNAL_NAME: &str = "polymarket_convert_complete";
 
 /// RFC 4122 OID namespace (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
@@ -87,6 +88,12 @@ enum SignalPayloadKind {
         legs: Vec<TrackedPositionLeg>,
         amount: Decimal,
     },
+    Merge {
+        account_id: AccountId,
+        condition_id: String,
+        legs: Vec<TrackedPositionLeg>,
+        amount: Decimal,
+    },
     Convert {
         account_id: AccountId,
         group_id: String,
@@ -107,6 +114,23 @@ impl SignalPayload {
         Self {
             name: SPLIT_SIGNAL_NAME,
             kind: SignalPayloadKind::Split {
+                account_id,
+                condition_id,
+                legs,
+                amount,
+            },
+        }
+    }
+
+    pub(super) fn merge(
+        account_id: AccountId,
+        condition_id: String,
+        legs: Vec<TrackedPositionLeg>,
+        amount: Decimal,
+    ) -> Self {
+        Self {
+            name: MERGE_SIGNAL_NAME,
+            kind: SignalPayloadKind::Merge {
                 account_id,
                 condition_id,
                 legs,
@@ -161,6 +185,27 @@ impl SignalPayload {
                     })
                     .collect::<Vec<_>>(),
                 "pusd_delta": (-*amount).to_string(),
+            })
+            .to_string(),
+            SignalPayloadKind::Merge {
+                account_id,
+                condition_id,
+                legs,
+                amount,
+            } => serde_json::json!({
+                "account_id": account_id.to_string(),
+                "condition_id": condition_id,
+                "transaction_id": transaction_id,
+                "legs": legs
+                    .iter()
+                    .map(|leg| {
+                        serde_json::json!({
+                            "instrument_id": leg.instrument_id.to_string(),
+                            "quantity_delta": (-*amount).to_string(),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "pusd_delta": amount.to_string(),
             })
             .to_string(),
             SignalPayloadKind::Convert {
@@ -570,6 +615,7 @@ fn projection_fill_price(
             .get(&instrument_id)
             .and_then(|s| s.avg_px_open)
             .unwrap_or(dec!(0.5)),
+        (SignalPayloadKind::Merge { .. }, _, _) => dec!(0.5),
         (
             SignalPayloadKind::Convert {
                 burned_legs,

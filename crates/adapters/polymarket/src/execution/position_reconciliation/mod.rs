@@ -159,6 +159,13 @@ pub(crate) struct SplitRequest {
 }
 
 #[derive(Debug)]
+pub(crate) struct MergeRequest {
+    pub(crate) condition_id: String,
+    pub(crate) legs: Vec<TrackedPositionLeg>,
+    pub(crate) amount: Decimal,
+}
+
+#[derive(Debug)]
 pub(crate) struct ConvertRequest {
     pub(crate) group: ConvertGroup,
     pub(crate) burned_legs: Vec<TrackedPositionLeg>,
@@ -169,6 +176,7 @@ pub(crate) struct ConvertRequest {
 #[derive(Debug)]
 pub(crate) enum PositionOperationRequest {
     Split(SplitRequest),
+    Merge(MergeRequest),
     Convert(ConvertRequest),
 }
 
@@ -420,6 +428,34 @@ impl PositionReconciliation {
                 let effect = OperationEffect {
                     pusd_delta: -amount,
                     signal: SignalPayload::split(self.account_id, condition_id, legs, amount),
+                };
+                (tracked_legs, revision_legs, amount, effect)
+            }
+            PositionOperationRequest::Merge(MergeRequest {
+                condition_id,
+                legs,
+                amount,
+            }) => {
+                let mut revision_legs = Vec::with_capacity(legs.len());
+                let mut seen_revisions = AHashSet::with_capacity(legs.len());
+                let mut tracked_legs = Vec::with_capacity(legs.len());
+
+                for leg in &legs {
+                    if seen_revisions.insert(leg.instrument_id) {
+                        revision_legs.push(leg.instrument_id);
+                    }
+
+                    if instrument_in_report_scope(leg.instrument_id, None, load_ids) {
+                        tracked_legs.push(TrackedLeg {
+                            leg: leg.clone(),
+                            role: LegRole::Burn,
+                        });
+                    }
+                }
+
+                let effect = OperationEffect {
+                    pusd_delta: amount,
+                    signal: SignalPayload::merge(self.account_id, condition_id, legs, amount),
                 };
                 (tracked_legs, revision_legs, amount, effect)
             }
