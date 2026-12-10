@@ -65,6 +65,7 @@ pub struct BacktestExecutionClient {
     queued_events: Rc<RefCell<DispatchQueue<OrderEventAny>>>,
     routing: bool,
     _frozen_account: bool,
+    external_fills_may_open_positions: bool,
 }
 
 impl Debug for BacktestExecutionClient {
@@ -116,7 +117,13 @@ impl BacktestExecutionClient {
             queued_events: Rc::new(RefCell::new(DispatchQueue::new())),
             routing,
             _frozen_account: frozen_account,
+            external_fills_may_open_positions: false,
         }
+    }
+
+    /// Sets whether external reconciliation fill reports without a cached order may open positions.
+    pub const fn set_external_fills_may_open_positions(&mut self, value: bool) {
+        self.external_fills_may_open_positions = value;
     }
 
     fn get_order(&self, client_order_id: ClientOrderId) -> anyhow::Result<OrderAny> {
@@ -159,6 +166,10 @@ impl ExecutionClient for BacktestExecutionClient {
 
     fn oms_type(&self) -> OmsType {
         self.core.oms_type
+    }
+
+    fn external_fills_may_open_positions(&self) -> bool {
+        self.external_fills_may_open_positions
     }
 
     fn get_account(&self) -> Option<AccountAny> {

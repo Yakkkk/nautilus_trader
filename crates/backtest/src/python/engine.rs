@@ -171,6 +171,7 @@ impl PyBacktestEngine {
             liquidation_trigger_ratio = None,
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+            external_fills_may_open_positions = false,
         )
     )]
     #[expect(
@@ -215,6 +216,7 @@ impl PyBacktestEngine {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        external_fills_may_open_positions: bool,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -289,6 +291,7 @@ impl PyBacktestEngine {
             .liquidation_enabled(liquidation_enabled)
             .liquidation_trigger_ratio(liquidation_trigger_ratio.unwrap_or(1.0))
             .liquidation_cancel_open_orders(liquidation_cancel_open_orders)
+            .external_fills_may_open_positions(external_fills_may_open_positions)
             .build_simulated(starting_balances, models, modules, use_message_queue)
             .map_err(config_error_to_pyvalue_err)?;
 
@@ -1911,6 +1914,7 @@ mod model_tests {
                     None,
                     true,
                     OrderPriorityResetPolicy::PriceChange,
+                    false,
                 )
                 .unwrap();
 

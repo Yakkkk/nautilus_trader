@@ -44,8 +44,9 @@ use nautilus_polymarket::{
     },
     positions::{PolymarketPositionClient, PolymarketPositionOutcome},
     signing::eip712::{
-        CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, DepositWalletCall, EXCHANGE_V3,
-        NEG_RISK_CTF_COLLATERAL_ADAPTER, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
+        CONDITIONAL_TOKENS, CTF_COLLATERAL_ADAPTER, DEPOSIT_WALLET_FACTORY, DepositWalletCall,
+        EXCHANGE_V3, NEG_RISK_CTF_COLLATERAL_ADAPTER, POLYMARKET_COLLATERAL_TOKEN,
+        POSITION_MANAGER, ROUTER,
     },
 };
 use rstest::rstest;
@@ -92,7 +93,13 @@ struct TestServerState {
     collateral_balance: Arc<tokio::sync::Mutex<u64>>,
     router_allowance: Arc<tokio::sync::Mutex<u64>>,
     router_operator: Arc<tokio::sync::Mutex<bool>>,
+    allowance_overrides: Arc<tokio::sync::Mutex<HashMap<alloy_primitives::Address, u64>>>,
+    operator_overrides: Arc<tokio::sync::Mutex<HashMap<alloy_primitives::Address, bool>>>,
     position_balances: Arc<tokio::sync::Mutex<[u64; 2]>>,
+    ctf_position_balances: Arc<tokio::sync::Mutex<HashMap<alloy_primitives::U256, u64>>>,
+    ctf_default_position_balance: Arc<tokio::sync::Mutex<u64>>,
+    finalized_timestamp: Arc<tokio::sync::Mutex<u64>>,
+    finalized_nonce: Arc<tokio::sync::Mutex<Option<u64>>>,
     payout: Arc<tokio::sync::Mutex<Option<u64>>>,
 }
 
@@ -138,7 +145,13 @@ impl Default for TestServerState {
             collateral_balance: Arc::new(tokio::sync::Mutex::new(4_000_001)),
             router_allowance: Arc::new(tokio::sync::Mutex::new(3_000_002)),
             router_operator: Arc::new(tokio::sync::Mutex::new(true)),
+            allowance_overrides: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            operator_overrides: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             position_balances: Arc::new(tokio::sync::Mutex::new([2_000_003, 1_000_004])),
+            ctf_position_balances: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ctf_default_position_balance: Arc::new(tokio::sync::Mutex::new(3_000_003)),
+            finalized_timestamp: Arc::new(tokio::sync::Mutex::new(0)),
+            finalized_nonce: Arc::new(tokio::sync::Mutex::new(None)),
             payout: Arc::new(tokio::sync::Mutex::new(Some(750_005))),
         }
     }
@@ -150,7 +163,10 @@ fn market_json(neg_risk: bool) -> Value {
         "condition_id": CONDITION_ID,
         "closed": false,
         "neg_risk": neg_risk,
-        "tokens": []
+        "tokens": [
+            {"token_id": "1", "outcome": "Yes", "winner": false},
+            {"token_id": "2", "outcome": "No", "winner": false}
+        ]
     })
 }
 
@@ -346,6 +362,8 @@ pub(super) async fn split_test_client(
     ]);
     *state.market.lock().await = market;
     *state.submit_body.lock().await = submit;
+    *state.collateral_balance.lock().await = 40_000_000;
+    *state.router_allowance.lock().await = 40_000_000;
     let address = start_mock_server(state.clone()).await;
     SplitTestClient {
         client: position_client_with_timeout(&address, 8),
@@ -371,6 +389,7 @@ pub(super) async fn convert_test_client(
     *state.markets_by_condition.lock().await = markets;
     *state.submit_body.lock().await = submit;
     *state.position_balances.lock().await = [no_balance_base_units, no_balance_base_units];
+    *state.ctf_default_position_balance.lock().await = no_balance_base_units;
     let address = start_mock_server(state.clone()).await;
     SplitTestClient {
         client: position_client_with_timeout(&address, 8),
@@ -1139,13 +1158,43 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
     let result = if body["method"] == "eth_getCode" {
         state.rpc_code_gate.wait().await;
         state.rpc_code.lock().await.clone()
+    } else if body["method"] == "eth_getBlockByNumber" && body["params"][0] == "finalized" {
+        let timestamp = *state.finalized_timestamp.lock().await;
+        return Json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"timestamp": format!("0x{timestamp:x}")}
+        }));
+    } else if body["method"] == "eth_call" && body["params"][1] == "finalized" {
+        let data = body["params"][0]["data"].as_str().unwrap();
+        let nonce_selector = alloy_primitives::keccak256(b"nonce()");
+
+        if data.starts_with(&format!(
+            "0x{}",
+            alloy_primitives::hex::encode(&nonce_selector[..4])
+        )) {
+            let nonce = match *state.finalized_nonce.lock().await {
+                Some(override_nonce) => alloy_primitives::U256::from(override_nonce),
+                None => state.nonce.lock().await["nonce"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            };
+            return Json(json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{nonce:064x}")}));
+        }
+
+        return Json(
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "unsupported finalized call"}}),
+        );
     } else if body["method"] != "eth_call" || body["params"][1] != "latest" {
         return Json(
             json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "unsupported method or block"}}),
         );
     } else {
+        let to = body["params"][0]["to"].as_str().unwrap();
         let data = body["params"][0]["data"].as_str().unwrap();
-        if let Some(response) = position_rpc_response(&state, data).await {
+        if let Some(response) = position_rpc_response(&state, to, data).await {
             return Json(response);
         }
 
@@ -1204,16 +1253,59 @@ async fn handle_rpc(State(state): State<TestServerState>, Json(body): Json<Value
     Json(json!({"jsonrpc": "2.0", "id": 1, "result": result}))
 }
 
-async fn position_rpc_response(state: &TestServerState, data: &str) -> Option<Value> {
+async fn position_rpc_response(state: &TestServerState, to: &str, data: &str) -> Option<Value> {
     let call_selector = &data[..10];
 
     let value = match call_selector {
         "0x70a08231" => Some(*state.collateral_balance.lock().await),
-        "0xdd62ed3e" => Some(*state.router_allowance.lock().await),
-        "0xe985e9c5" => Some(u64::from(*state.router_operator.lock().await)),
+        "0xdd62ed3e" => {
+            let spender: alloy_primitives::Address =
+                format!("0x{}", &data[data.len() - 40..]).parse().unwrap();
+            let allowance = state
+                .allowance_overrides
+                .lock()
+                .await
+                .get(&spender)
+                .copied();
+            Some(match allowance {
+                Some(override_val) => override_val,
+                None => *state.router_allowance.lock().await,
+            })
+        }
+        "0xe985e9c5" => {
+            let operator: alloy_primitives::Address =
+                format!("0x{}", &data[data.len() - 40..]).parse().unwrap();
+            let approved = state
+                .operator_overrides
+                .lock()
+                .await
+                .get(&operator)
+                .copied();
+            Some(u64::from(match approved {
+                Some(override_val) => override_val,
+                None => *state.router_operator.lock().await,
+            }))
+        }
         "0x00fdd58e" => {
-            let outcome = usize::from_str_radix(&data[data.len() - 2..], 16).unwrap();
-            Some(state.position_balances.lock().await[outcome])
+            if to.eq_ignore_ascii_case(&format!("{POSITION_MANAGER:#x}")) {
+                let outcome = usize::from_str_radix(&data[data.len() - 2..], 16).unwrap();
+                Some(state.position_balances.lock().await[outcome])
+            } else if to.eq_ignore_ascii_case(&format!("{CONDITIONAL_TOKENS:#x}")) {
+                let token_id =
+                    alloy_primitives::U256::from_str_radix(&data[data.len() - 64..], 16).unwrap();
+                let balance = state
+                    .ctf_position_balances
+                    .lock()
+                    .await
+                    .get(&token_id)
+                    .copied();
+                Some(match balance {
+                    Some(override_val) => override_val,
+                    None => *state.ctf_default_position_balance.lock().await,
+                })
+            } else {
+                None
+            }
         }
         _ => None,
     };
@@ -2401,4 +2493,291 @@ async fn test_v2_convert_positions_rejects_synthetic_other_condition() {
     assert!(matches!(error, Error::BadRequest(_)));
     assert!(error.to_string().contains("synthetic Other"));
     assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+}
+
+#[rstest]
+#[case::standard_insufficient_balance(false, true)]
+#[case::standard_insufficient_allowance(false, false)]
+#[case::neg_risk_insufficient_balance(true, true)]
+#[case::neg_risk_insufficient_allowance(true, false)]
+#[tokio::test]
+async fn test_v1_ctf_split_rejects_insufficient_pusd_or_adapter_allowance_without_locking_wallet(
+    #[case] neg_risk: bool,
+    #[case] fail_balance: bool,
+) {
+    let state = TestServerState::default();
+    *state.market.lock().await = market_json(neg_risk);
+    let expected_adapter = if neg_risk {
+        NEG_RISK_CTF_COLLATERAL_ADAPTER
+    } else {
+        CTF_COLLATERAL_ADAPTER
+    };
+
+    if fail_balance {
+        *state.collateral_balance.lock().await = 999_999;
+    } else {
+        state
+            .allowance_overrides
+            .lock()
+            .await
+            .insert(expected_adapter, 999_999);
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = position_client(&addr);
+
+    let e = client
+        .split_position(CONDITION_ID, dec!(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::BadRequest(_)));
+    if fail_balance {
+        assert!(e.to_string().contains("insufficient pUSD"));
+    } else {
+        assert!(
+            e.to_string()
+                .contains(&format!("adapter {expected_adapter:#x} is insufficient"))
+        );
+    }
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+
+    // Fix balance or allowance and verify the same client submits immediately without wallet lock
+    if fail_balance {
+        *state.collateral_balance.lock().await = 2_000_000;
+    } else {
+        state
+            .allowance_overrides
+            .lock()
+            .await
+            .insert(expected_adapter, 2_000_000);
+    }
+
+    let tx = client.split_position(CONDITION_ID, dec!(1)).await.unwrap();
+    assert_eq!(tx.transaction_id(), "tx-1");
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 1);
+}
+
+#[rstest]
+#[case::merge_standard_missing_operator("merge_standard", "operator")]
+#[case::merge_standard_missing_yes("merge_standard", "yes_balance")]
+#[case::merge_standard_missing_no("merge_standard", "no_balance")]
+#[case::merge_neg_risk_missing_operator("merge_neg_risk", "operator")]
+#[case::convert_missing_operator("convert", "operator")]
+#[case::convert_missing_no_balance("convert", "no_balance")]
+#[tokio::test]
+async fn test_v1_ctf_merge_and_convert_reject_missing_operator_or_token_balance(
+    #[case] scenario: &str,
+    #[case] missing: &str,
+) {
+    let state = TestServerState::default();
+    let nrm_id = format!("0x{}00", "ab".repeat(31));
+    let cid_a = format!("0x{}01", "11".repeat(31));
+    let cid_b = format!("0x{}02", "22".repeat(31));
+
+    let expected_operator = match scenario {
+        "merge_standard" => {
+            *state.market.lock().await = market_json(false);
+            CTF_COLLATERAL_ADAPTER
+        }
+        "merge_neg_risk" => {
+            *state.market.lock().await = market_json(true);
+            NEG_RISK_CTF_COLLATERAL_ADAPTER
+        }
+        "convert" => {
+            state.markets_by_condition.lock().await.insert(
+                cid_a.clone(),
+                v1_neg_risk_market_json(&cid_a, &nrm_id, 0, "1001", "1002"),
+            );
+            state.markets_by_condition.lock().await.insert(
+                cid_b.clone(),
+                v1_neg_risk_market_json(&cid_b, &nrm_id, 1, "2001", "2002"),
+            );
+            NEG_RISK_CTF_COLLATERAL_ADAPTER
+        }
+        _ => unreachable!(),
+    };
+
+    match missing {
+        "operator" => {
+            state
+                .operator_overrides
+                .lock()
+                .await
+                .insert(expected_operator, false);
+        }
+        "yes_balance" => {
+            state
+                .ctf_position_balances
+                .lock()
+                .await
+                .insert(alloy_primitives::U256::from(1_u64), 999_999);
+        }
+        "no_balance" => {
+            let short_token = if scenario == "convert" {
+                2002_u64
+            } else {
+                2_u64
+            };
+            state
+                .ctf_position_balances
+                .lock()
+                .await
+                .insert(alloy_primitives::U256::from(short_token), 999_999);
+        }
+        _ => unreachable!(),
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = position_client(&addr);
+
+    let result = if scenario == "convert" {
+        client.convert_positions(&[&cid_a, &cid_b], dec!(1)).await
+    } else {
+        client.merge_positions(CONDITION_ID, dec!(1)).await
+    };
+
+    let e = result.unwrap_err();
+    assert!(matches!(e, Error::BadRequest(_)));
+    if missing == "operator" {
+        assert!(e.to_string().contains(&format!(
+            "adapter {expected_operator:#x} as a ConditionalTokens operator"
+        )));
+    } else {
+        assert!(e.to_string().contains("insufficient CTF position balance"));
+    }
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 0);
+
+    // Restore approvals and balances and confirm the same client can now submit cleanly
+    state.operator_overrides.lock().await.clear();
+    state.ctf_position_balances.lock().await.clear();
+
+    let tx = if scenario == "convert" {
+        client
+            .convert_positions(&[&cid_a, &cid_b], dec!(1))
+            .await
+            .unwrap()
+    } else {
+        client.merge_positions(CONDITION_ID, dec!(1)).await.unwrap()
+    };
+    assert_eq!(tx.transaction_id(), "tx-1");
+    assert_eq!(state.submit_count.load(Ordering::Acquire), 1);
+}
+
+#[rstest]
+#[case::unknown_submit_timeout(true)]
+#[case::failed_terminal_unchanged_nonce(false)]
+#[tokio::test]
+async fn test_wallet_submission_stays_locked_before_deadline_and_unlocks_after_finalized_expiry(
+    #[case] timeout_unknown: bool,
+) {
+    let state = TestServerState::default();
+
+    if timeout_unknown {
+        *state.submit_delay.lock().await = Duration::from_millis(1_500);
+    } else {
+        *state.poll_pages.lock().await = VecDeque::from([
+            json!({
+                "transaction_id": "tx-1",
+                "state": "STATE_FAILED",
+                "error_msg": "execution reverted"
+            }),
+            json!({
+                "transaction_id": "tx-1",
+                "state": "STATE_FAILED",
+                "error_msg": "execution reverted"
+            }),
+            json!({
+                "transaction_id": "tx-1",
+                "state": "STATE_FAILED",
+                "error_msg": "execution reverted"
+            }),
+        ]);
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let client = if timeout_unknown {
+        position_client_with_timeout(&addr, 1)
+    } else {
+        position_client(&addr)
+    };
+
+    if timeout_unknown {
+        let e = client
+            .split_position(CONDITION_ID, dec!(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Timeout));
+        *state.submit_delay.lock().await = Duration::ZERO;
+    } else {
+        let tx = client.split_position(CONDITION_ID, dec!(1)).await.unwrap();
+        assert_eq!(tx.transaction_id(), "tx-1");
+    }
+
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
+    let first_submit = state.last_submit.lock().await.clone().unwrap();
+    assert_eq!(first_submit["nonce"], "7");
+    let deadline: u64 = first_submit["depositWalletParams"]["deadline"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // At finalized_timestamp == deadline, submission must stay locked
+    *state.finalized_timestamp.lock().await = deadline;
+    let retry_client = position_client(&addr);
+    let e = retry_client
+        .split_position(CONDITION_ID, dec!(1))
+        .await
+        .unwrap_err();
+
+    if timeout_unknown {
+        assert!(
+            e.to_string()
+                .contains("Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations")
+        );
+    } else {
+        assert!(
+            e.to_string()
+                .contains("Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations")
+        );
+    }
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
+
+    // Even past deadline, lagging finalized_nonce < previous.nonce must stay locked
+    *state.finalized_timestamp.lock().await = deadline + 1;
+    *state.finalized_nonce.lock().await = Some(6);
+    let e = retry_client
+        .split_position(CONDITION_ID, dec!(1))
+        .await
+        .unwrap_err();
+
+    if timeout_unknown {
+        assert!(
+            e.to_string()
+                .contains("Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations")
+        );
+    } else {
+        assert!(
+            e.to_string()
+                .contains("Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations")
+        );
+    }
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 1);
+
+    // Once finalized_timestamp > deadline and finalized_nonce == previous.nonce, lock self-heals and reuses nonce 7
+    *state.finalized_nonce.lock().await = Some(7);
+    *state.submit_body.lock().await = json!({
+        "transactionID": "tx-2",
+        "state": "STATE_NEW"
+    });
+    let recovered = retry_client
+        .split_position(CONDITION_ID, dec!(1))
+        .await
+        .unwrap();
+    assert_eq!(recovered.transaction_id(), "tx-2");
+    assert_eq!(state.submit_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.last_submit.lock().await.as_ref().unwrap()["nonce"],
+        "7"
+    );
 }

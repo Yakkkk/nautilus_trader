@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Polygon reads for Deposit Wallet identity and V2 position operations.
+//! Polygon reads for Deposit Wallet identity and position operations.
 
 use std::{collections::HashMap, fmt::Debug};
 
@@ -30,7 +30,8 @@ use serde_json::json;
 use crate::{
     http::error::{Error, Result},
     signing::eip712::{
-        DEPOSIT_WALLET_FACTORY, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER, ROUTER,
+        CONDITIONAL_TOKENS, DEPOSIT_WALLET_FACTORY, POLYMARKET_COLLATERAL_TOKEN, POSITION_MANAGER,
+        ROUTER,
     },
 };
 
@@ -133,6 +134,109 @@ impl WalletVerifier {
             .map_err(|e| Error::decode(format!("Invalid Deposit Wallet nonce: {e}")))
     }
 
+    pub(super) async fn verify_ctf_split(
+        &self,
+        owner: Address,
+        adapter: Address,
+        amount: U256,
+    ) -> Result<()> {
+        let balance = self
+            .read(
+                POLYMARKET_COLLATERAL_TOKEN,
+                balanceOfCall { account: owner },
+            )
+            .await?;
+
+        if balance < amount {
+            return Err(Error::bad_request(
+                "Deposit Wallet has insufficient pUSD for split",
+            ));
+        }
+
+        let allowance = self
+            .read(
+                POLYMARKET_COLLATERAL_TOKEN,
+                allowanceCall {
+                    owner,
+                    spender: adapter,
+                },
+            )
+            .await?;
+
+        if allowance < amount {
+            return Err(Error::bad_request(format!(
+                "Deposit Wallet pUSD allowance for CTF collateral adapter {adapter:#x} is insufficient"
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub(super) async fn verify_ctf_positions(
+        &self,
+        owner: Address,
+        operator: Address,
+        token_ids: &[U256],
+        amount: U256,
+    ) -> Result<()> {
+        let approved = self
+            .read(CONDITIONAL_TOKENS, isApprovedForAllCall { owner, operator })
+            .await?;
+
+        if !approved {
+            return Err(Error::bad_request(format!(
+                "Deposit Wallet must approve CTF collateral adapter {operator:#x} as a ConditionalTokens operator"
+            )));
+        }
+
+        for &id in token_ids {
+            let balance = self
+                .read(
+                    CONDITIONAL_TOKENS,
+                    PositionLedger::balanceOfCall { owner, id },
+                )
+                .await?;
+
+            if balance < amount {
+                return Err(Error::bad_request(format!(
+                    "Deposit Wallet has insufficient CTF position balance for {id}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Reads the finalized Polygon block timestamp (seconds) and the Deposit Wallet nonce at `"finalized"`.
+    pub(super) async fn finalized_nonce_and_timestamp(
+        &self,
+        wallet: Address,
+    ) -> Result<(U256, U256)> {
+        let block = self
+            .rpc_value("eth_getBlockByNumber", json!(["finalized", false]))
+            .await?;
+        let timestamp_hex = block
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| {
+                value
+                    .strip_prefix("0x")
+                    .or_else(|| value.strip_prefix("0X"))
+            })
+            .ok_or_else(|| Error::decode("Polygon RPC finalized block omitted hex timestamp"))?;
+        let finalized_timestamp = U256::from_str_radix(timestamp_hex, 16).map_err(|e| {
+            Error::decode(format!("Invalid Polygon finalized block timestamp: {e}"))
+        })?;
+
+        let nonce = self
+            .call_at(wallet, nonceCall {}.abi_encode(), "finalized")
+            .await?;
+        let finalized_nonce = nonceCall::abi_decode_returns_validate(&nonce)
+            .map_err(|e| Error::decode(format!("Invalid finalized Deposit Wallet nonce: {e}")))?;
+
+        Ok((finalized_nonce, finalized_timestamp))
+    }
+
     pub(super) async fn verify_v2_split(&self, owner: Address, amount: U256) -> Result<()> {
         let balance = self
             .read(
@@ -230,13 +334,27 @@ impl WalletVerifier {
     }
 
     async fn call(&self, target: Address, data: Vec<u8>) -> Result<Bytes> {
+        self.call_at(target, data, "latest").await
+    }
+
+    async fn call_at(&self, target: Address, data: Vec<u8>, block: &str) -> Result<Bytes> {
         self.rpc("eth_call", json!([
             {"to": format!("{target:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(data))},
-            "latest"
+            block
         ])).await
     }
 
     async fn rpc(&self, method: &str, params: serde_json::Value) -> Result<Bytes> {
+        let result = self.rpc_value(method, params).await?;
+        serde_json::from_value(result)
+            .map_err(|_| Error::decode("Polygon RPC returned an invalid response"))
+    }
+
+    async fn rpc_value(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let body = serde_json::to_vec(
             &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
         )?;
@@ -294,7 +412,7 @@ impl Debug for WalletVerifier {
 struct RpcResponse {
     jsonrpc: String,
     id: u64,
-    result: Option<Bytes>,
+    result: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
 }
 

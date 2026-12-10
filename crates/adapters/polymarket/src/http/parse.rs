@@ -101,6 +101,10 @@ pub struct PolymarketInstrumentDef {
     pub market_slug: Option<String>,
     /// Whether the market uses the neg-risk CTF exchange contract.
     pub neg_risk: Option<bool>,
+    /// Negative-risk market ID grouping conditions in the same event.
+    pub neg_risk_market_id: Option<String>,
+    /// Whether negative-risk augmented rules apply to this market or event.
+    pub neg_risk_augmented: Option<bool>,
     /// Source used to resolve the market.
     pub resolution_source: Option<String>,
     /// Crypto market resolution configuration.
@@ -151,6 +155,27 @@ pub(super) fn parse_gamma_market_with_event_cache(
         market.active.unwrap_or(false) && !closed && market.accepting_orders.unwrap_or(false);
 
     let neg_risk = market.neg_risk;
+    let neg_risk_market_id = market
+        .neg_risk_market_id
+        .clone()
+        .or_else(|| market.parent_event.as_ref()?.neg_risk_market_id.clone())
+        .or_else(|| {
+            market
+                .events
+                .as_ref()?
+                .iter()
+                .find_map(|event| event.neg_risk_market_id.clone())
+        });
+    let neg_risk_augmented = market
+        .neg_risk_augmented
+        .or_else(|| market.parent_event.as_ref()?.neg_risk_augmented)
+        .or_else(|| {
+            market
+                .events
+                .as_ref()?
+                .iter()
+                .find_map(|event| event.neg_risk_augmented)
+        });
 
     let gamma_event = market.parent_event.as_ref().map(|event| {
         Arc::clone(
@@ -189,6 +214,8 @@ pub(super) fn parse_gamma_market_with_event_cache(
             closed,
             market_slug: market.market_slug.clone(),
             neg_risk,
+            neg_risk_market_id: neg_risk_market_id.clone(),
+            neg_risk_augmented,
             resolution_source: market.resolution_source.clone(),
             crypto_market_config: market.crypto_market_config.clone(),
             fee_schedule: market.fee_schedule.clone(),
@@ -647,6 +674,20 @@ fn build_info(def: &PolymarketInstrumentDef) -> Params {
 
     if let Some(neg_risk) = def.neg_risk {
         map.insert("neg_risk".to_string(), serde_json::Value::Bool(neg_risk));
+    }
+
+    if let Some(neg_risk_market_id) = &def.neg_risk_market_id {
+        map.insert(
+            "neg_risk_market_id".to_string(),
+            serde_json::Value::String(neg_risk_market_id.clone()),
+        );
+    }
+
+    if let Some(neg_risk_augmented) = def.neg_risk_augmented {
+        map.insert(
+            "neg_risk_augmented".to_string(),
+            serde_json::Value::Bool(neg_risk_augmented),
+        );
     }
 
     if let Some(resolution_source) = &def.resolution_source {
@@ -1580,5 +1621,72 @@ mod tests {
         enrich_market_fee_schedule(&mut market);
 
         assert!(market.fee_schedule.is_none());
+    }
+
+    #[rstest]
+    fn test_parse_gamma_market_populates_top_level_neg_risk_market_id_and_augmented() {
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
+
+        // 1. Market-level negRiskMarketID and negRiskAugmented populate top-level BinaryOption.info
+        let mut market = load_gamma_market("gamma_market.json");
+        market.neg_risk = Some(true);
+        market.neg_risk_market_id = Some("0xmarket_nrm_id".to_string());
+        market.neg_risk_augmented = Some(true);
+
+        let defs = parse_gamma_market(&market).unwrap();
+        let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
+        let InstrumentAny::BinaryOption(binary) = instrument else {
+            panic!("expected BinaryOption");
+        };
+        let info = binary.info.as_ref().expect("info must be populated");
+        assert_eq!(info.get_str("neg_risk_market_id"), Some("0xmarket_nrm_id"));
+        assert_eq!(info.get_bool("neg_risk_augmented"), Some(true));
+
+        // 2. Fallback to parent_event when market-level fields are None
+        let mut event: GammaEvent = serde_json::from_str(
+            r#"{
+                "id": "evt-1",
+                "slug": "test-event",
+                "title": "Test Event",
+                "negRisk": true,
+                "negRiskMarketID": "0xparent_nrm_id",
+                "negRiskAugmented": true
+            }"#,
+        )
+        .unwrap();
+        event.neg_risk_market_id = Some("0xparent_nrm_id".to_string());
+        event.neg_risk_augmented = Some(true);
+
+        let mut market_with_parent = load_gamma_market("gamma_market.json");
+        market_with_parent.neg_risk = Some(true);
+        market_with_parent.neg_risk_market_id = None;
+        market_with_parent.neg_risk_augmented = None;
+        market_with_parent.parent_event = Some(Arc::new(event.clone()));
+
+        let defs = parse_gamma_market(&market_with_parent).unwrap();
+        let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
+        let InstrumentAny::BinaryOption(binary) = instrument else {
+            panic!("expected BinaryOption");
+        };
+        let info = binary.info.as_ref().expect("info must be populated");
+        assert_eq!(info.get_str("neg_risk_market_id"), Some("0xparent_nrm_id"));
+        assert_eq!(info.get_bool("neg_risk_augmented"), Some(true));
+
+        // 3. Fallback to events list when parent_event is None
+        let mut market_with_events = load_gamma_market("gamma_market.json");
+        market_with_events.neg_risk = Some(true);
+        market_with_events.neg_risk_market_id = None;
+        market_with_events.neg_risk_augmented = None;
+        market_with_events.parent_event = None;
+        market_with_events.events = Some(vec![event]);
+
+        let defs = parse_gamma_market(&market_with_events).unwrap();
+        let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
+        let InstrumentAny::BinaryOption(binary) = instrument else {
+            panic!("expected BinaryOption");
+        };
+        let info = binary.info.as_ref().expect("info must be populated");
+        assert_eq!(info.get_str("neg_risk_market_id"), Some("0xparent_nrm_id"));
+        assert_eq!(info.get_bool("neg_risk_augmented"), Some(true));
     }
 }

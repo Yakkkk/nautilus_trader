@@ -37,15 +37,16 @@ use rust_decimal::Decimal;
 use self::{
     amounts::pusd_to_base_units,
     calldata::{
-        PositionCall, encode_approval, encode_convert_position_v2, encode_convert_positions,
-        encode_horizontal_merge_v2, encode_merge_positions, encode_merge_positions_v2,
-        encode_redeem_position_v2, encode_redeem_positions, encode_split_position,
-        encode_split_position_v2, parse_condition_id_v2, parse_v2_neg_risk_condition,
+        PositionCall, collateral_adapter, encode_approval, encode_convert_position_v2,
+        encode_convert_positions, encode_horizontal_merge_v2, encode_merge_positions,
+        encode_merge_positions_v2, encode_redeem_position_v2, encode_redeem_positions,
+        encode_split_position, encode_split_position_v2, parse_condition_id_v2,
+        parse_v2_neg_risk_condition,
     },
 };
 use crate::{
     common::{
-        consts::MARKET_VERSION_V2,
+        consts::{MARKET_VERSION_V2, SUPPORTED_MARKET_VERSION},
         credential::{EvmPrivateKey, RelayerApiKey},
         parse::{validate_data_market_version, validate_outcome_ids, validate_outcomes},
     },
@@ -66,7 +67,8 @@ use crate::{
         },
     },
     signing::eip712::{
-        DepositWalletCall, OrderSigner, approval_plan_v2, parse_address, parse_bytes32,
+        DepositWalletCall, NEG_RISK_CTF_COLLATERAL_ADAPTER, OrderSigner, approval_plan_v2,
+        parse_address, parse_bytes32,
     },
 };
 
@@ -112,6 +114,7 @@ pub struct PolymarketPositionTransaction {
     relayer: PolymarketRelayerHttpClient,
     transaction_id: String,
     state: RelayerTransactionState,
+    error_msg: Option<String>,
     wait_timeout: Duration,
     poll_interval: Duration,
 }
@@ -121,6 +124,12 @@ impl PolymarketPositionTransaction {
     #[must_use]
     pub fn transaction_id(&self) -> &str {
         &self.transaction_id
+    }
+
+    /// Relayer error detail returned at submit time when present.
+    #[must_use]
+    pub fn error_msg(&self) -> Option<&str> {
+        self.error_msg.as_deref()
     }
 
     /// Polls the Relayer until the transaction is confirmed, failed, or invalid.
@@ -324,7 +333,15 @@ impl PolymarketPositionClient {
         };
         let call = match market {
             PositionMarket::Ctf { neg_risk, .. } => {
-                encode_split_position(condition_id, amount, neg_risk)?
+                let call = encode_split_position(condition_id, amount, neg_risk)?;
+                self.wallet
+                    .verify_ctf_split(
+                        self.deposit_wallet,
+                        collateral_adapter(neg_risk),
+                        base_amount,
+                    )
+                    .await?;
+                call
             }
             PositionMarket::V2 { .. } => {
                 let call = encode_split_position_v2(condition_id, amount)?;
@@ -345,7 +362,7 @@ impl PolymarketPositionClient {
 
         if let Some(operation) = operation.as_mut() {
             operation
-                .finish(result.transaction_id(), &result.state)
+                .finish(result.transaction_id(), &result.state, result.error_msg())
                 .await;
         }
 
@@ -393,8 +410,10 @@ impl PolymarketPositionClient {
             PositionMarket::Ctf { .. } => {
                 let mut expected_neg_risk_market_id: Option<B256> = None;
                 let mut seen_conditions = AHashSet::with_capacity(markets.len());
+                let mut burned_condition_ids = Vec::with_capacity(markets.len());
                 let mut seen_indices = AHashSet::with_capacity(markets.len());
                 let mut index_set = U256::ZERO;
+                let mut no_token_ids = Vec::with_capacity(markets.len());
                 let mut burned_legs = Vec::with_capacity(markets.len());
 
                 for market in markets {
@@ -422,6 +441,8 @@ impl PolymarketPositionClient {
                         .and_then(|()| validate_outcomes(&outcomes))
                         .map_err(|e| Error::bad_request(e.to_string()))?;
                     let no_token_id = extract_v1_no_token(&tokens, &outcomes)?;
+                    let no_token_u256 = U256::from_str_radix(&no_token_id, 10)
+                        .map_err(|e| Error::bad_request(e.to_string()))?;
 
                     let condition_bytes = parse_bytes32(&condition_id, "condition_id")?;
                     if !seen_conditions.insert(condition_bytes) {
@@ -478,6 +499,8 @@ impl PolymarketPositionClient {
                     }
 
                     index_set |= U256::from(1_u8) << usize::from(question_index);
+                    no_token_ids.push(no_token_u256);
+                    burned_condition_ids.push(format!("{condition_bytes:#x}"));
                     burned_legs.push(TrackedPositionLeg {
                         instrument_id: instrument_id_from_market_token(&condition_id, &no_token_id),
                         token_id: no_token_id,
@@ -493,11 +516,23 @@ impl PolymarketPositionClient {
                     index_set,
                     amount,
                 )?];
+
+                self.wallet
+                    .verify_ctf_positions(
+                        self.deposit_wallet,
+                        NEG_RISK_CTF_COLLATERAL_ADAPTER,
+                        &no_token_ids,
+                        base_amount,
+                    )
+                    .await?;
+
                 let request = ConvertRequest {
                     group: ConvertGroup::V1 {
                         neg_risk_market_id,
                         burned_conditions: seen_conditions,
                     },
+                    market_version: SUPPORTED_MARKET_VERSION,
+                    burned_condition_ids,
                     burned_legs,
                     amount,
                     pusd_credit,
@@ -507,6 +542,7 @@ impl PolymarketPositionClient {
             PositionMarket::V2 { .. } => {
                 let mut expected_event_id: Option<FixedBytes<29>> = None;
                 let mut seen_conditions = AHashSet::with_capacity(markets.len());
+                let mut burned_condition_ids = Vec::with_capacity(markets.len());
                 let mut seen_indices = AHashSet::with_capacity(markets.len());
                 let mut no_position_ids = Vec::with_capacity(markets.len());
                 let mut burned_legs = Vec::with_capacity(markets.len());
@@ -555,6 +591,7 @@ impl PolymarketPositionClient {
 
                     let no_position_id = position_ids[1];
                     no_position_ids.push(no_position_id);
+                    burned_condition_ids.push(format!("{:#x}", parsed.condition_id));
                     let no_token_id = no_position_id.to_string();
                     burned_legs.push(TrackedPositionLeg {
                         instrument_id: instrument_id_from_market_token(&condition_id, &no_token_id),
@@ -584,6 +621,8 @@ impl PolymarketPositionClient {
                         event_id,
                         burned_conditions: seen_conditions,
                     },
+                    market_version: MARKET_VERSION_V2,
+                    burned_condition_ids,
                     burned_legs,
                     amount,
                     pusd_credit,
@@ -604,7 +643,7 @@ impl PolymarketPositionClient {
 
         if let Some(operation) = operation.as_mut() {
             operation
-                .finish(result.transaction_id(), &result.state)
+                .finish(result.transaction_id(), &result.state, result.error_msg())
                 .await;
         }
 
@@ -638,8 +677,29 @@ impl PolymarketPositionClient {
             None
         };
         let call = match market {
-            PositionMarket::Ctf { neg_risk, .. } => {
-                encode_merge_positions(condition_id, amount, neg_risk)?
+            PositionMarket::Ctf {
+                neg_risk,
+                ref tokens,
+                ..
+            } => {
+                let call = encode_merge_positions(condition_id, amount, neg_risk)?;
+                validate_outcome_ids(tokens).map_err(|e| Error::bad_request(e.to_string()))?;
+                let token_ids = tokens
+                    .iter()
+                    .map(|token| {
+                        U256::from_str_radix(token, 10)
+                            .map_err(|e| Error::bad_request(e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.wallet
+                    .verify_ctf_positions(
+                        self.deposit_wallet,
+                        collateral_adapter(neg_risk),
+                        &token_ids,
+                        base_amount,
+                    )
+                    .await?;
+                call
             }
             PositionMarket::V2 { position_ids, .. } => {
                 let call = encode_merge_positions_v2(condition_id, amount)?;
@@ -660,7 +720,7 @@ impl PolymarketPositionClient {
 
         if let Some(operation) = operation.as_mut() {
             operation
-                .finish(result.transaction_id(), &result.state)
+                .finish(result.transaction_id(), &result.state, result.error_msg())
                 .await;
         }
 
@@ -896,13 +956,10 @@ impl PolymarketPositionClient {
         Option<PositionOperationGuard>,
     )> {
         let mut submission = self.submission.lock().await;
-        if let Some(previous) = submission.as_ref() {
-            let Some(transaction_id) = previous.transaction_id.as_deref() else {
-                return Err(Error::exchange(
-                    "Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations",
-                ));
-            };
 
+        if let Some(previous) = submission.as_ref()
+            && let Some(transaction_id) = previous.transaction_id.as_deref()
+        {
             let transaction = self.relayer.get_transaction(transaction_id).await?;
             if !transaction.state.is_terminal() {
                 return Err(Error::exchange(format!(
@@ -911,18 +968,67 @@ impl PolymarketPositionClient {
             }
         }
 
-        let nonce = self
+        let mut nonce = self
             .wallet
             .verify(self.signer.address(), self.deposit_wallet)
             .await?;
         let now = U256::from(self.clock.get_time_ns().as_u64() / 1_000_000_000);
 
-        if let Some(previous) = submission.as_ref()
-            && nonce <= previous.nonce
-        {
-            return Err(Error::exchange(
-                "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations",
-            ));
+        if let Some(previous) = submission.as_ref() {
+            let latest_nonce_advanced = previous.transaction_id.is_some() && nonce > previous.nonce;
+
+            if !latest_nonce_advanced {
+                let prev_nonce = previous.nonce;
+                let prev_deadline = previous.deadline;
+                let prev_tx_known = previous.transaction_id.is_some();
+
+                match self
+                    .wallet
+                    .finalized_nonce_and_timestamp(self.deposit_wallet)
+                    .await
+                {
+                    Ok((finalized_nonce, _)) if finalized_nonce > prev_nonce => {
+                        nonce = nonce.max(finalized_nonce);
+                        *submission = None;
+                    }
+                    Ok((finalized_nonce, finalized_timestamp))
+                        if finalized_timestamp > prev_deadline && finalized_nonce == prev_nonce =>
+                    {
+                        log::info!(
+                            "Deposit Wallet submission expired past finalized block: wallet={:#x}, nonce={prev_nonce}, deadline={prev_deadline}, finalized_timestamp={finalized_timestamp}; reclaiming lock",
+                            self.deposit_wallet,
+                        );
+                        *submission = None;
+                    }
+                    Ok((finalized_nonce, finalized_timestamp)) => {
+                        let remaining = prev_deadline.saturating_sub(finalized_timestamp);
+
+                        if !prev_tx_known {
+                            return Err(Error::exchange(format!(
+                                "Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations (finalized_nonce={finalized_nonce}, remaining_secs={remaining})"
+                            )));
+                        }
+                        return Err(Error::exchange(format!(
+                            "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations (finalized_nonce={finalized_nonce}, remaining_secs={remaining})"
+                        )));
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "Failed to read finalized Deposit Wallet state for expiry recovery: wallet={:#x}, error={e}",
+                            self.deposit_wallet,
+                        );
+
+                        if !prev_tx_known {
+                            return Err(Error::exchange(
+                                "Previous Deposit Wallet submit outcome is unknown; reconcile it before further operations",
+                            ));
+                        }
+                        return Err(Error::exchange(
+                            "Deposit Wallet nonce has not advanced; reconcile the previous submission before further operations",
+                        ));
+                    }
+                }
+            }
         }
 
         let deadline = now.saturating_add(U256::from(self.deadline_secs));
@@ -951,6 +1057,7 @@ impl PolymarketPositionClient {
             .transpose()?;
         *submission = Some(WalletSubmission {
             nonce,
+            deadline,
             transaction_id: None,
         });
 
@@ -985,6 +1092,7 @@ impl PolymarketPositionClient {
 
         *submission = Some(WalletSubmission {
             nonce,
+            deadline,
             transaction_id: Some(transaction_id.clone()),
         });
 
@@ -993,6 +1101,7 @@ impl PolymarketPositionClient {
                 relayer: self.relayer.clone(),
                 transaction_id,
                 state: submitted.state,
+                error_msg: submitted.error_msg,
                 wait_timeout: self.wait_timeout,
                 poll_interval: self.poll_interval,
             },
@@ -1077,6 +1186,7 @@ fn extract_v1_no_token(tokens: &[String], outcomes: &[String]) -> Result<String>
 #[derive(Debug)]
 struct WalletSubmission {
     nonce: U256,
+    deadline: U256,
     transaction_id: Option<String>,
 }
 

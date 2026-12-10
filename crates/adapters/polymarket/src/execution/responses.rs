@@ -52,7 +52,7 @@ use crate::{
         models::PolymarketOpenOrder,
         query::{OrderResponse, OrderResponseStatus},
     },
-    websocket::dispatch::WsDispatchState,
+    websocket::dispatch::{WsDispatchState, emit_trade_confirmed_signal},
 };
 
 #[expect(clippy::too_many_arguments)]
@@ -332,6 +332,7 @@ pub(super) fn confirm_modify_replacement(
         &activity.reports,
         fill_tracker,
         settlement,
+        order_contexts,
         emitter,
         clock,
     );
@@ -545,6 +546,7 @@ pub(super) fn drain_pending_reports_for_known_order(
         &buffered,
         fill_tracker,
         settlement,
+        order_contexts,
         emitter,
         clock,
     );
@@ -589,6 +591,7 @@ pub(super) fn accept_order_with_pending_fills(
         &[],
         fill_tracker,
         settlement,
+        order_contexts,
         emitter,
         clock,
     );
@@ -695,6 +698,7 @@ pub(super) fn handle_order_response(
         &buffered,
         fill_tracker,
         settlement,
+        order_contexts,
         emitter,
         clock,
     );
@@ -820,6 +824,7 @@ fn emit_drained_activity(
     reports: &[OrderStatusReport],
     fill_tracker: &OrderFillTrackerMap,
     settlement: &SettlementRegistry,
+    order_contexts: &OrderContextRegistry,
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
 ) {
@@ -829,7 +834,12 @@ fn emit_drained_activity(
         })
     });
 
+    let mut drained_trades = Vec::new();
+
     for fill in fills {
+        if let Some(correction) = &fill.correction {
+            drained_trades.push((correction.venue_trade_id.clone(), fill.report.ts_event));
+        }
         emit_drained_fill(order, &fill, fill_tracker, settlement, emitter, clock);
     }
 
@@ -849,27 +859,45 @@ fn emit_drained_activity(
     let context = OrderContext::from(order);
     let is_taker_terminal = matches!(context.time_in_force, TimeInForce::Fok | TimeInForce::Ioc);
 
-    if batch_blocks || has_unfilled_terminal || (!has_filled && !is_taker_terminal) {
-        return;
-    }
-
-    if settlement.blocks_terminal_bookkeeping(&venue_order_id) {
-        return;
-    }
-
-    if context.time_in_force == TimeInForce::Fok || has_filled {
-        if let Some(quantity) = fill_tracker.check_terminal_quantity_normalization(&venue_order_id)
-        {
-            emit_terminal_quantity_update(order, venue_order_id, quantity, emitter, clock);
-        }
-    } else if context.time_in_force == TimeInForce::Ioc
-        && let Some(remainder) = fill_tracker.take_terminal_ioc_remainder(&venue_order_id)
+    if !batch_blocks
+        && !has_unfilled_terminal
+        && (has_filled || is_taker_terminal)
+        && !settlement.blocks_terminal_bookkeeping(&venue_order_id)
     {
-        log::debug!(
-            "Closing terminal IOC order {venue_order_id} as Canceled after buffered fills \
-             (unfilled remainder={remainder})"
+        if context.time_in_force == TimeInForce::Fok || has_filled {
+            if let Some(quantity) =
+                fill_tracker.check_terminal_quantity_normalization(&venue_order_id)
+            {
+                emit_terminal_quantity_update(order, venue_order_id, quantity, emitter, clock);
+            }
+        } else if context.time_in_force == TimeInForce::Ioc
+            && let Some(remainder) = fill_tracker.take_terminal_ioc_remainder(&venue_order_id)
+        {
+            log::debug!(
+                "Closing terminal IOC order {venue_order_id} as Canceled after buffered fills \
+                 (unfilled remainder={remainder})"
+            );
+            emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns());
+        }
+    }
+
+    for (venue_trade_id, ts_event) in drained_trades {
+        emit_trade_confirmed_signal(
+            &venue_trade_id,
+            ts_event,
+            settlement,
+            emitter,
+            clock,
+            |leg_venue_order_id| {
+                (*leg_venue_order_id == venue_order_id)
+                    .then(|| order.client_order_id())
+                    .or_else(|| {
+                        order_contexts
+                            .get(leg_venue_order_id)
+                            .map(|context| context.identity.client_order_id)
+                    })
+            },
         );
-        emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns());
     }
 }
 
@@ -1152,7 +1180,10 @@ fn handle_fok_rest_status(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+    use nautilus_common::{
+        messages::{ExecutionEvent, ExecutionReport},
+        signal::Signal,
+    };
     use nautilus_core::{Params, UnixNanos, collections::AtomicMap};
     use nautilus_model::{
         enums::{AccountType, LiquiditySide, OrderSide},
@@ -1169,9 +1200,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        common::enums::{
-            PolymarketEventType, PolymarketLiquiditySide, PolymarketOrderSide,
-            PolymarketOrderStatus, PolymarketOutcome, PolymarketTradeStatus,
+        common::{
+            consts::TRADE_CONFIRMED_SIGNAL_NAME,
+            enums::{
+                PolymarketEventType, PolymarketLiquiditySide, PolymarketOrderSide,
+                PolymarketOrderStatus, PolymarketOutcome, PolymarketTradeStatus,
+            },
         },
         execution::{
             fill_tracker::FillCorrectionMetadata,
@@ -3279,6 +3313,19 @@ mod tests {
             ExecutionEvent::Order(event @ OrderEventAny::Canceled(_)) => event,
             other => panic!("expected canceled event, was {other:?}"),
         };
+        let confirmed_signal = match receiver
+            .try_recv()
+            .expect("expected trade confirmed signal")
+        {
+            ExecutionEvent::Data(custom) => custom,
+            other => panic!("expected trade confirmed signal, was {other:?}"),
+        };
+        let signal = confirmed_signal
+            .data
+            .as_any()
+            .downcast_ref::<Signal>()
+            .expect("custom data should be Signal");
+        assert_eq!(signal.name.as_str(), TRADE_CONFIRMED_SIGNAL_NAME);
 
         order.apply(accepted).unwrap();
         order.apply(venue_fill).unwrap();
@@ -3299,6 +3346,7 @@ mod tests {
             &[],
             &fill_tracker,
             &settlement,
+            &order_contexts,
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
         );
@@ -3367,6 +3415,7 @@ mod tests {
                 .is_some()
         );
         let clock = nautilus_core::time::get_atomic_clock_realtime();
+        let order_contexts = OrderContextRegistry::default();
 
         emit_drained_activity(
             &order,
@@ -3375,6 +3424,7 @@ mod tests {
             &[],
             &fill_tracker,
             &settlement,
+            &order_contexts,
             &emitter,
             clock,
         );
@@ -3389,6 +3439,7 @@ mod tests {
             &[],
             &fill_tracker,
             &settlement,
+            &order_contexts,
             &emitter,
             clock,
         );
@@ -3478,6 +3529,7 @@ mod tests {
             &[],
             &fill_tracker,
             &settlement,
+            &OrderContextRegistry::default(),
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
         );

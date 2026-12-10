@@ -378,6 +378,9 @@ pub struct GammaMarket {
     /// Neg-risk market ID for CTF exchange interaction.
     #[serde(rename = "negRiskMarketID")]
     pub neg_risk_market_id: Option<String>,
+    /// Whether the negative-risk market uses augmented conversion rules.
+    #[serde(default, rename = "negRiskAugmented")]
+    pub neg_risk_augmented: Option<bool>,
     /// Fee schedule for this market.
     pub fee_schedule: Option<FeeSchedule>,
     /// Whether fees are enabled for this market.
@@ -521,6 +524,9 @@ pub struct GammaEvent {
     /// Neg-risk market ID.
     #[serde(rename = "negRiskMarketID")]
     pub neg_risk_market_id: Option<String>,
+    /// Whether the negative-risk event uses augmented conversion rules.
+    #[serde(default, rename = "negRiskAugmented")]
+    pub neg_risk_augmented: Option<bool>,
     /// Whether event is featured.
     pub featured: Option<bool>,
     /// Game ID for sport markets, kept verbatim because Gamma emits both

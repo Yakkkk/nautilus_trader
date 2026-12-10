@@ -338,6 +338,8 @@ class BacktestVenueConfig:
     def liquidation_trigger_ratio(self) -> float: ...
     @property
     def liquidation_cancel_open_orders(self) -> bool: ...
+    @property
+    def external_fills_may_open_positions(self) -> bool: ...
     def __new__(
         cls,
         name: str,
@@ -374,6 +376,7 @@ class BacktestVenueConfig:
         liquidation_trigger_ratio: float | None = None,
         liquidation_cancel_open_orders: bool | None = None,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy | None = None,
+        external_fills_may_open_positions: bool | None = None,
     ) -> BacktestVenueConfig: ...
 
 @typing.final
@@ -480,6 +483,7 @@ class BacktestEngine:
         liquidation_trigger_ratio: float | None = None,
         liquidation_cancel_open_orders: bool = True,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy = execution.OrderPriorityResetPolicy.PRICE_CHANGE,
+        external_fills_may_open_positions: bool = False,
     ) -> None: ...
     def change_fill_model(self, venue: model.Venue, fill_model: typing.Any) -> None: ...
     def add_data(

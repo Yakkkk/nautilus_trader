@@ -75,6 +75,7 @@ pub(crate) use responses::is_post_only_crossing;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
+pub use self::position_reconciliation::FAILED_SIGNAL_NAME;
 pub(crate) use self::reports::get_pusd_currency;
 use self::{
     context::OrderContextRegistry,
@@ -84,6 +85,7 @@ use self::{
     settlement::SettlementRegistry,
     submitter::OrderSubmitter,
 };
+pub use crate::common::consts::TRADE_CONFIRMED_SIGNAL_NAME;
 use crate::{
     common::{consts::POLYMARKET_VENUE, credential::Secrets, enums::PolymarketSignatureType},
     config::PolymarketExecutionClientConfig,

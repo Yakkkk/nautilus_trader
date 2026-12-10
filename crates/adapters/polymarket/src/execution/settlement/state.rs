@@ -18,7 +18,7 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide},
     events::OrderFilled,
-    identifiers::{InstrumentId, TradeId, VenueOrderId},
+    identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     types::{Money, Price, Quantity},
 };
 
@@ -104,6 +104,8 @@ pub(crate) struct SettlementLeg {
     pub authorized: bool,
     pub report_routed: bool,
     pub venue_evidence: bool,
+    /// Whether this leg was reconstructed during startup hydration.
+    pub hydrated: bool,
 }
 
 impl SettlementLeg {
@@ -124,6 +126,7 @@ impl SettlementLeg {
             authorized: false,
             report_routed: false,
             venue_evidence: true,
+            hydrated: false,
         }
     }
 
@@ -169,6 +172,19 @@ pub(crate) struct UncertainOrder {
     pub kind: UncertainOrderKind,
 }
 
+/// Snapshot of one owned leg used to construct a `polymarket_trade_confirmed` signal payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmedTradeLegSnapshot {
+    pub trade_id: TradeId,
+    pub venue_order_id: VenueOrderId,
+    pub instrument_id: InstrumentId,
+    pub order_side: OrderSide,
+    pub liquidity_side: LiquiditySide,
+    pub last_qty: Quantity,
+    pub last_px: Price,
+    pub applied_client_order_id: Option<ClientOrderId>,
+}
+
 /// One synchronized settlement record per venue trade.
 #[derive(Debug)]
 pub(crate) struct SettlementRecord {
@@ -185,6 +201,8 @@ pub(crate) struct SettlementRecord {
     /// evidence after a terminal REST result, or a provisional trade from an earlier stream
     /// session.
     pub refresh_requested: bool,
+    /// Whether `polymarket_trade_confirmed` has already been emitted or suppressed during hydration.
+    pub confirmed_signal_emitted: bool,
 }
 
 impl SettlementRecord {
@@ -197,6 +215,7 @@ impl SettlementRecord {
             hard_fault: None,
             terminal_rest_legs: None,
             refresh_requested: false,
+            confirmed_signal_emitted: false,
         }
     }
 

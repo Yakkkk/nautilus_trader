@@ -308,6 +308,7 @@ impl BacktestEngine {
         let routing = Some(config.routing);
         let frozen_account = Some(config.frozen_account);
         let use_message_queue = config.use_message_queue;
+        let external_fills_may_open_positions = config.external_fills_may_open_positions;
 
         let exchange =
             SimulatedExchange::new(config, self.kernel.cache.clone(), self.kernel.clock.clone())?;
@@ -315,7 +316,7 @@ impl BacktestEngine {
 
         let account_id = AccountId::from(format!("{venue}-001").as_str());
 
-        let exec_client = BacktestExecutionClient::new(
+        let mut exec_client = BacktestExecutionClient::new(
             self.config.trader_id(),
             account_id,
             &exchange,
@@ -324,6 +325,7 @@ impl BacktestEngine {
             routing,
             frozen_account,
         );
+        exec_client.set_external_fills_may_open_positions(external_fills_may_open_positions);
 
         if !use_message_queue {
             exchange
@@ -2880,7 +2882,7 @@ mod tests {
         events::{OrderEventAny, order::spec::OrderUpdatedSpec},
         identifiers::{
             AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, OrderListId, PositionId,
-            StrategyId, TraderId, Venue, VenueOrderId,
+            StrategyId, TradeId, TraderId, Venue, VenueOrderId,
         },
         instruments::{
             BinaryOption, CryptoPerpetual, Instrument, InstrumentAny,
@@ -2890,6 +2892,7 @@ mod tests {
             Order, OrderAny, OrderTestBuilder,
             stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
         },
+        reports::FillReport,
         types::{Currency, Money, Price, Quantity},
     };
     use nautilus_system::{Controller, KernelEventStore, RegisteredComponents, trader::Trader};
@@ -7292,5 +7295,75 @@ instance = ResetStrategy(config)
             .unwrap()
             .market_status;
         assert_eq!(market_status, MarketStatus::Closed);
+    }
+
+    #[rstest]
+    #[case::disabled(false)]
+    #[case::enabled(true)]
+    fn test_backtest_external_fills_open_positions_when_enabled(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] external_fills_may_open_positions: bool,
+    ) {
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        let instrument_id = instrument.id();
+        let venue = instrument_id.venue;
+        let account_id = AccountId::from(format!("{venue}-001").as_str());
+
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .external_fills_may_open_positions(external_fills_may_open_positions)
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+        engine.add_instrument(&instrument).unwrap();
+        engine
+            .venues
+            .get(&venue)
+            .unwrap()
+            .borrow_mut()
+            .initialize_account();
+
+        let qty = Quantity::from("1.000");
+        let px = Price::from("1000.00");
+        let report = FillReport::new(
+            account_id,
+            instrument_id,
+            VenueOrderId::from("V-SYNTH-SPLIT-BUY"),
+            TradeId::from("T-SYNTH-SPLIT-BUY"),
+            OrderSide::Buy,
+            qty,
+            px,
+            Money::zero(instrument.quote_currency()),
+            LiquiditySide::NoLiquiditySide,
+            None,
+            None,
+            UnixNanos::from(10),
+            UnixNanos::from(10),
+            None,
+        );
+
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .reconcile_fill_report(&report);
+
+        let cache = engine.kernel.cache.borrow();
+        let open_positions =
+            cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+
+        if external_fills_may_open_positions {
+            assert_eq!(open_positions.len(), 1);
+            assert_eq!(open_positions[0].side, PositionSide::Long);
+            assert_eq!(open_positions[0].quantity, qty);
+        } else {
+            assert!(open_positions.is_empty());
+        }
     }
 }

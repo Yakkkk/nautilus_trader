@@ -100,7 +100,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
-    reports::OrderStatusReport,
+    reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use nautilus_portfolio::Portfolio;
@@ -178,6 +178,7 @@ fn create_config(
         oto_full_trigger: false,
         price_protection_points: 0,
         order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+        external_fills_may_open_positions: false,
     }
 }
 
@@ -4948,6 +4949,7 @@ fn test_instrument_close_sync_cleanup_handles_synchronous_position_closed_reentr
             oto_full_trigger: false,
             price_protection_points: 0,
             order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+            external_fills_may_open_positions: false,
         };
         let core = ExecutionClientCore::new(
             trader_id,
@@ -6886,6 +6888,7 @@ fn test_submit_order_through_exec_engine_no_reentrant_panic(
         oto_full_trigger: false,
         price_protection_points: 0,
         order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+        external_fills_may_open_positions: false,
     };
     let core = ExecutionClientCore::new(
         trader_id,
@@ -12513,4 +12516,79 @@ fn create_depth(instrument_id: InstrumentId, asks: &[(&str, &str)]) -> OrderBook
         1.into(),
         1.into(),
     )
+}
+
+#[rstest]
+#[case::disabled(false)]
+#[case::enabled(true)]
+fn test_sandbox_external_fills_open_positions_when_enabled(
+    trader_id: TraderId,
+    instrument: InstrumentAny,
+    #[case] external_fills_may_open_positions: bool,
+) {
+    let harness = setup_engine_harness_with_config(trader_id, &instrument, None, |config| {
+        config.external_fills_may_open_positions = external_fills_may_open_positions;
+    });
+
+    let venue = instrument.id().venue;
+    let account_id = AccountId::from(format!("{venue}-001").as_str());
+    let quote_currency = instrument.quote_currency();
+    let account_state = AccountState::new(
+        account_id,
+        AccountType::Cash,
+        vec![AccountBalance::new(
+            Money::new(100_000.0, quote_currency),
+            Money::zero(quote_currency),
+            Money::new(100_000.0, quote_currency),
+        )],
+        vec![],
+        true,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+        Some(quote_currency),
+    );
+    harness
+        .cache
+        .borrow_mut()
+        .add_account(AccountAny::Cash(CashAccount::new(
+            account_state,
+            false,
+            false,
+        )))
+        .unwrap();
+
+    let qty = Quantity::from("1.000");
+    let px = Price::from("1000.00");
+
+    let report = FillReport::new(
+        account_id,
+        instrument.id(),
+        VenueOrderId::from("V-SYNTH-SPLIT-BUY"),
+        TradeId::from("T-SYNTH-SPLIT-BUY"),
+        OrderSide::Buy,
+        qty,
+        px,
+        Money::zero(instrument.quote_currency()),
+        LiquiditySide::NoLiquiditySide,
+        None,
+        None,
+        UnixNanos::from(10),
+        UnixNanos::from(10),
+        None,
+    );
+
+    harness.engine.borrow_mut().reconcile_fill_report(&report);
+
+    let cache = harness.cache.borrow();
+    let open_positions =
+        cache.positions_open(None, Some(&instrument.id()), None, Some(&account_id), None);
+
+    if external_fills_may_open_positions {
+        assert_eq!(open_positions.len(), 1);
+        assert_eq!(open_positions[0].side, PositionSide::Long);
+        assert_eq!(open_positions[0].quantity, qty);
+    } else {
+        assert!(open_positions.is_empty());
+    }
 }

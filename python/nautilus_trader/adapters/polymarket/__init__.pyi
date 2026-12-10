@@ -307,7 +307,9 @@ class PolymarketExecutionClientFactory:
 
 @typing.final
 class PolymarketFeeModel(execution.FeeModel):
-    def __new__(cls) -> typing.Self: ...
+    @property
+    def include_maker_rebates(self) -> bool: ...
+    def __new__(cls, include_maker_rebates: bool = ...) -> typing.Self: ...
     def get_commission(
         self,
         order: typing.Any,

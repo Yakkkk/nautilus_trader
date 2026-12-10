@@ -31,7 +31,7 @@ use nautilus_model::{
     reports::FillReport,
     types::{Money, Price, Quantity},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rust_decimal_macros::dec;
 use ustr::Ustr;
 use uuid::Uuid;
@@ -54,6 +54,9 @@ use crate::{
 pub(super) const SPLIT_SIGNAL_NAME: &str = "polymarket_split_complete";
 pub(super) const MERGE_SIGNAL_NAME: &str = "polymarket_merge_complete";
 pub(super) const CONVERT_SIGNAL_NAME: &str = "polymarket_convert_complete";
+
+/// Signal name emitted when a submitted position operation fails terminally.
+pub const FAILED_SIGNAL_NAME: &str = "polymarket_position_op_failed";
 
 /// RFC 4122 OID namespace (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
 const UUID_NAMESPACE_OID: [u8; 16] = [
@@ -97,6 +100,8 @@ enum SignalPayloadKind {
     Convert {
         account_id: AccountId,
         group_id: String,
+        market_version: &'static str,
+        burned_condition_ids: Vec<String>,
         burned_legs: Vec<TrackedPositionLeg>,
         minted_legs: Vec<TrackedPositionLeg>,
         amount: Decimal,
@@ -139,9 +144,12 @@ impl SignalPayload {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn convert(
         account_id: AccountId,
         group_id: String,
+        market_version: &'static str,
+        burned_condition_ids: Vec<String>,
         burned_legs: Vec<TrackedPositionLeg>,
         minted_legs: Vec<TrackedPositionLeg>,
         amount: Decimal,
@@ -152,6 +160,8 @@ impl SignalPayload {
             kind: SignalPayloadKind::Convert {
                 account_id,
                 group_id,
+                market_version,
+                burned_condition_ids,
                 burned_legs,
                 minted_legs,
                 amount,
@@ -215,6 +225,7 @@ impl SignalPayload {
                 minted_legs,
                 amount,
                 pusd_credit,
+                ..
             } => serde_json::json!({
                 "account_id": account_id.to_string(),
                 "group_id": group_id,
@@ -238,6 +249,72 @@ impl SignalPayload {
                     })
                     .collect::<Vec<_>>(),
                 "pusd_delta": pusd_credit.to_string(),
+            })
+            .to_string(),
+        }
+    }
+
+    pub(super) fn render_failure(
+        &self,
+        transaction_id: &str,
+        status: &str,
+        error_msg: Option<&str>,
+    ) -> String {
+        match &self.kind {
+            SignalPayloadKind::Split {
+                account_id,
+                condition_id,
+                amount,
+                ..
+            } => serde_json::json!({
+                "account_id": account_id.to_string(),
+                "operation": "split",
+                "transaction_id": transaction_id,
+                "status": status,
+                "error_msg": error_msg,
+                "condition_id": condition_id,
+                "market_version": serde_json::Value::Null,
+                "group_id": serde_json::Value::Null,
+                "burned_condition_ids": serde_json::Value::Null,
+                "amount": amount.to_string(),
+            })
+            .to_string(),
+            SignalPayloadKind::Merge {
+                account_id,
+                condition_id,
+                amount,
+                ..
+            } => serde_json::json!({
+                "account_id": account_id.to_string(),
+                "operation": "merge",
+                "transaction_id": transaction_id,
+                "status": status,
+                "error_msg": error_msg,
+                "condition_id": condition_id,
+                "market_version": serde_json::Value::Null,
+                "group_id": serde_json::Value::Null,
+                "burned_condition_ids": serde_json::Value::Null,
+                "amount": amount.to_string(),
+            })
+            .to_string(),
+            SignalPayloadKind::Convert {
+                account_id,
+                group_id,
+                market_version,
+                burned_condition_ids,
+                amount,
+                ..
+            } => serde_json::json!({
+                "account_id": account_id.to_string(),
+                "operation": "convert",
+                "transaction_id": transaction_id,
+                "status": status,
+                "error_msg": error_msg,
+                "condition_id": serde_json::Value::Null,
+                "market_version": market_version,
+                "group_id": group_id,
+                "burned_condition_ids": burned_condition_ids,
+                "amount": amount.to_string(),
             })
             .to_string(),
         }
@@ -472,12 +549,15 @@ impl PositionReconciliation {
             };
 
             let price_precision = instrument.price_precision();
-            let min_px = instrument.price_increment().as_decimal();
-            let max_px = (Decimal::ONE - min_px).max(min_px);
-            let raw_px =
-                projection_fill_price(&effect.signal.kind, tracked.role, order_side, id, &cached);
-            let clamped_px = raw_px.clamp(min_px, max_px);
-            let last_px = Price::from_decimal_dp(clamped_px, price_precision)?;
+            let raw_px = projection_fill_price(
+                &effect.signal.kind,
+                tracked.role,
+                order_side,
+                id,
+                price_precision,
+                &cached,
+            );
+            let last_px = Price::from_decimal_dp(raw_px, price_precision)?;
 
             let trade_id =
                 position_operation_trade_id(self.account_id, transaction_id, id, order_side);
@@ -529,7 +609,12 @@ impl PositionReconciliation {
         Ok(fills)
     }
 
-    fn emit_signal(&self, name: &str, value: String, now: UnixNanos) -> anyhow::Result<()> {
+    pub(super) fn emit_signal(
+        &self,
+        name: &str,
+        value: String,
+        now: UnixNanos,
+    ) -> anyhow::Result<()> {
         let signal = Signal::new(Ustr::from(name), value, now, now);
         let data_type = DataType::new(&format!("Signal{}", title_case(name)), None, None);
         self.emitter
@@ -607,6 +692,7 @@ fn projection_fill_price(
     role: LegRole,
     order_side: OrderSide,
     instrument_id: InstrumentId,
+    price_precision: u8,
     cached: &AHashMap<InstrumentId, CachedPositionSnapshot>,
 ) -> Decimal {
     match (kind, role, order_side) {
@@ -614,7 +700,8 @@ fn projection_fill_price(
         (SignalPayloadKind::Split { .. }, _, _) => cached
             .get(&instrument_id)
             .and_then(|s| s.avg_px_open)
-            .unwrap_or(dec!(0.5)),
+            .unwrap_or(dec!(0.5))
+            .clamp(Decimal::ZERO, Decimal::ONE),
         (SignalPayloadKind::Merge { .. }, _, _) => dec!(0.5),
         (
             SignalPayloadKind::Convert {
@@ -649,15 +736,34 @@ fn projection_fill_price(
                 } else {
                     Decimal::ZERO
                 };
-                let residual = (burned_cost_per_share - pusd_credit_per_share).max(Decimal::ZERO);
-                let minted_count = Decimal::from(minted_legs.len().max(1));
-                residual / minted_count
+                let minted_count = minted_legs.len().max(1);
+                let residual = (burned_cost_per_share - pusd_credit_per_share)
+                    .clamp(Decimal::ZERO, Decimal::from(minted_count));
+                let scale = 10_i128.pow(u32::from(price_precision));
+                let total_units = (residual * Decimal::from(scale))
+                    .round()
+                    .to_i128()
+                    .unwrap_or(0);
+                let m_i128 = minted_count as i128;
+                let base_units = total_units / m_i128;
+                let rem_units = total_units % m_i128;
+                let mint_idx = minted_legs
+                    .iter()
+                    .position(|leg| leg.instrument_id == instrument_id)
+                    .unwrap_or(0) as i128;
+                let leg_units = if mint_idx < rem_units {
+                    base_units + 1
+                } else {
+                    base_units
+                };
+                (Decimal::from(leg_units) / Decimal::from(scale)).clamp(Decimal::ZERO, Decimal::ONE)
             }
         }
         (SignalPayloadKind::Convert { .. }, _, _) => cached
             .get(&instrument_id)
             .and_then(|s| s.avg_px_open)
-            .unwrap_or(dec!(0.5)),
+            .unwrap_or(dec!(0.5))
+            .clamp(Decimal::ZERO, Decimal::ONE),
     }
 }
 

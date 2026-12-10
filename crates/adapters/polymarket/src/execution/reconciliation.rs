@@ -2786,6 +2786,8 @@ mod tests {
             closed: false,
             market_slug: None,
             neg_risk: None,
+            neg_risk_market_id: None,
+            neg_risk_augmented: None,
             resolution_source: None,
             crypto_market_config: None,
             fee_schedule: None,

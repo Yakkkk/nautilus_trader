@@ -44,6 +44,7 @@ class SandboxExecutionClientConfig:
         oto_full_trigger: bool = False,
         price_protection_points: int | None = None,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy = execution.OrderPriorityResetPolicy.PRICE_CHANGE,
+        external_fills_may_open_positions: bool = False,
     ) -> None: ...
     @property
     def account_id(self) -> model.AccountId: ...
@@ -101,6 +102,8 @@ class SandboxExecutionClientConfig:
     def oto_full_trigger(self) -> bool: ...
     @property
     def price_protection_points(self) -> int: ...
+    @property
+    def external_fills_may_open_positions(self) -> bool: ...
 
 @typing.final
 class SandboxExecutionClientFactory:

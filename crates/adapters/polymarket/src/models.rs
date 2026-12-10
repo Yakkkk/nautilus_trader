@@ -33,8 +33,9 @@ use crate::http::models::FeeSchedule;
 ///
 /// Taker fills pay the market's fee-equivalent amount. Maker fills receive a
 /// per-fill approximation of the daily maker rebate by applying the market's
-/// configured rebate rate to that fee-equivalent amount.
-#[derive(Clone, Copy, Debug, Default)]
+/// configured rebate rate to that fee-equivalent amount unless
+/// `include_maker_rebates` is `false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")
@@ -44,9 +45,35 @@ use crate::http::models::FeeSchedule;
     pyo3::pyclass(
         module = "nautilus_trader.adapters.polymarket",
         extends = PyFeeModel,
+        from_py_object,
     )
 )]
-pub struct PolymarketFeeModel;
+pub struct PolymarketFeeModel {
+    /// Whether maker fills credit negative commission rebates from `fee_schedule.rebateRate`.
+    pub include_maker_rebates: bool,
+}
+
+impl PolymarketFeeModel {
+    /// Creates a new [`PolymarketFeeModel`] with the specified maker rebate policy.
+    #[must_use]
+    pub const fn new(include_maker_rebates: bool) -> Self {
+        Self {
+            include_maker_rebates,
+        }
+    }
+
+    /// Creates a conservative [`PolymarketFeeModel`] that credits zero maker rebates.
+    #[must_use]
+    pub const fn without_maker_rebates() -> Self {
+        Self::new(false)
+    }
+}
+
+impl Default for PolymarketFeeModel {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
 
 impl FeeModel for PolymarketFeeModel {
     fn get_commission(
@@ -84,6 +111,10 @@ impl FeeModel for PolymarketFeeModel {
         let fill_price = fill_px.as_decimal();
         if !(Decimal::ZERO..=Decimal::ONE).contains(&fill_price) {
             anyhow::bail!("PolymarketFeeModel requires a fill price in [0, 1]");
+        }
+
+        if liquidity_side == LiquiditySide::Maker && !self.include_maker_rebates {
+            return Ok(Money::zero(instrument.quote_currency()));
         }
 
         let fee_equivalent = fill_quantity
@@ -157,7 +188,7 @@ mod tests {
             dec!(0.2345678901234567890123456789),
         )));
         let order = fill_order(&instrument, LiquiditySide::Taker);
-        let commission = PolymarketFeeModel
+        let commission = PolymarketFeeModel::default()
             .get_commission(
                 &order,
                 Quantity::from("30000000000000"),
@@ -198,7 +229,7 @@ mod tests {
         let instrument = instrument_with_schedule(Some(fee_schedule(fee_rate, rebate_rate)));
         let order = fill_order(&instrument, LiquiditySide::Maker);
 
-        let commission = PolymarketFeeModel
+        let commission = PolymarketFeeModel::default()
             .get_commission(
                 &order,
                 Quantity::from("100"),
@@ -216,7 +247,7 @@ mod tests {
         let instrument = instrument_with_schedule(Some(fee_schedule(dec!(0.05), dec!(0.15))));
         let order = fill_order(&instrument, LiquiditySide::Taker);
 
-        let commission = PolymarketFeeModel
+        let commission = PolymarketFeeModel::default()
             .get_commission(
                 &order,
                 Quantity::from("100"),
@@ -242,7 +273,7 @@ mod tests {
         let instrument = instrument_with_schedule(Some(fee_schedule(dec!(0.05), dec!(0.15))));
         let order = fill_order(&instrument, LiquiditySide::Taker);
 
-        let commission = PolymarketFeeModel
+        let commission = PolymarketFeeModel::default()
             .get_commission(
                 &order,
                 Quantity::from(fill_quantity),
@@ -265,7 +296,7 @@ mod tests {
         let instrument = instrument_with_schedule(Some(fee_schedule(dec!(0.05), dec!(0.15))));
         let order = fill_order(&instrument, LiquiditySide::Maker);
 
-        let commission = PolymarketFeeModel
+        let commission = PolymarketFeeModel::default()
             .get_commission(
                 &order,
                 Quantity::from(fill_quantity),
@@ -282,7 +313,7 @@ mod tests {
         let instrument = instrument_with_schedule(None);
         let order = fill_order(&instrument, LiquiditySide::Maker);
 
-        let commission = PolymarketFeeModel
+        let commission = PolymarketFeeModel::default()
             .get_commission(
                 &order,
                 Quantity::from("100"),
@@ -299,7 +330,7 @@ mod tests {
     fn test_runtime_handle_dispatches_polymarket_model() {
         let instrument = instrument_with_schedule(Some(fee_schedule(dec!(0.07), dec!(0.20))));
         let order = fill_order(&instrument, LiquiditySide::Maker);
-        let model = FeeModelHandle::new(PolymarketFeeModel);
+        let model = FeeModelHandle::new(PolymarketFeeModel::default());
 
         let commission = model
             .get_commission(
@@ -318,7 +349,7 @@ mod tests {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim());
         let order = fill_order(&instrument, LiquiditySide::Taker);
 
-        let result = PolymarketFeeModel.get_commission(
+        let result = PolymarketFeeModel::default().get_commission(
             &order,
             Quantity::from("100"),
             Price::from("0.50"),
@@ -342,7 +373,7 @@ mod tests {
             .build();
         let order = TestOrderStubs::make_accepted_order(&order);
 
-        let result = PolymarketFeeModel.get_commission(
+        let result = PolymarketFeeModel::default().get_commission(
             &order,
             Quantity::from("100"),
             Price::from("0.50"),
@@ -404,7 +435,7 @@ mod tests {
         let instrument = instrument_with_schedule(Some(schedule));
         let order = fill_order(&instrument, LiquiditySide::Taker);
 
-        let result = PolymarketFeeModel.get_commission(
+        let result = PolymarketFeeModel::default().get_commission(
             &order,
             Quantity::from("100"),
             Price::from("0.50"),
@@ -412,6 +443,49 @@ mod tests {
         );
 
         assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    fn test_polymarket_fee_model_without_maker_rebates_returns_zero_maker_commission() {
+        let instrument = instrument_with_schedule(Some(fee_schedule(dec!(0.05), dec!(0.15))));
+        let maker_order = fill_order(&instrument, LiquiditySide::Maker);
+        let taker_order = fill_order(&instrument, LiquiditySide::Taker);
+
+        let default_model = PolymarketFeeModel::default();
+        assert!(default_model.include_maker_rebates);
+        let default_maker = default_model
+            .get_commission(
+                &maker_order,
+                Quantity::from("100"),
+                Price::from("0.50"),
+                &instrument,
+            )
+            .unwrap();
+        assert_eq!(default_maker.as_decimal(), dec!(-0.1875));
+
+        let conservative_model = PolymarketFeeModel::without_maker_rebates();
+        assert!(!conservative_model.include_maker_rebates);
+        let conservative_maker = conservative_model
+            .get_commission(
+                &maker_order,
+                Quantity::from("100"),
+                Price::from("0.50"),
+                &instrument,
+            )
+            .unwrap();
+        assert_eq!(conservative_maker.as_decimal(), Decimal::ZERO);
+        assert_eq!(conservative_maker.currency, instrument.quote_currency());
+
+        let conservative_taker = conservative_model
+            .get_commission(
+                &taker_order,
+                Quantity::from("100"),
+                Price::from("0.50"),
+                &instrument,
+            )
+            .unwrap();
+        assert_eq!(conservative_taker.as_decimal(), dec!(1.25));
+        assert_eq!(conservative_taker.currency, instrument.quote_currency());
     }
 
     fn fee_schedule(rate: Decimal, rebate_rate: Decimal) -> FeeSchedule {

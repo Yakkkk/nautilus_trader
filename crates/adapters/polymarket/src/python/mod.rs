@@ -67,11 +67,19 @@ impl PolymarketFeeModel {
     ///
     /// Taker fills pay the market's fee-equivalent amount. Maker fills receive a
     /// per-fill approximation of the daily maker rebate by applying the market's
-    /// configured rebate rate to that fee-equivalent amount.
+    /// configured rebate rate to that fee-equivalent amount unless
+    /// `include_maker_rebates` is `false`.
     #[new]
+    #[pyo3(signature = (include_maker_rebates = true))]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    fn py_new() -> PyClassInitializer<Self> {
-        PyClassInitializer::from(PyFeeModel).add_subclass(Self)
+    fn py_new(include_maker_rebates: bool) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(PyFeeModel).add_subclass(Self::new(include_maker_rebates))
+    }
+
+    #[getter]
+    #[pyo3(name = "include_maker_rebates")]
+    fn py_include_maker_rebates(&self) -> bool {
+        self.include_maker_rebates
     }
 
     fn __repr__(&self) -> String {

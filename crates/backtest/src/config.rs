@@ -363,6 +363,9 @@ pub struct SimulatedVenueConfig {
     /// The queue-priority reset policy for successful modify commands.
     #[builder(default)]
     pub order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// If external reconciliation fill reports without a cached order may open or increase positions.
+    #[builder(default = false)]
+    pub external_fills_may_open_positions: bool,
 }
 
 impl<S: simulated_venue_config_builder::IsComplete> SimulatedVenueConfigBuilder<S> {
@@ -548,6 +551,9 @@ pub struct BacktestVenueConfig {
     liquidation_cancel_open_orders: bool,
     #[builder(default)]
     order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// If external reconciliation fill reports without a cached order may open or increase positions.
+    #[builder(default)]
+    external_fills_may_open_positions: bool,
 }
 
 impl<S: backtest_venue_config_builder::IsComplete> BacktestVenueConfigBuilder<S> {
@@ -818,6 +824,11 @@ impl BacktestVenueConfig {
         self.liquidation_cancel_open_orders
     }
 
+    #[must_use]
+    pub const fn external_fills_may_open_positions(&self) -> bool {
+        self.external_fills_may_open_positions
+    }
+
     #[cfg(feature = "streaming")]
     pub(crate) fn to_simulated(&self) -> anyhow::Result<SimulatedVenueConfig> {
         let starting_balances: Vec<Money> = self
@@ -910,6 +921,7 @@ fn build_simulated_venue(
         .liquidation_enabled(config.liquidation_enabled())
         .liquidation_trigger_ratio(config.liquidation_trigger_ratio())
         .liquidation_cancel_open_orders(config.liquidation_cancel_open_orders())
+        .external_fills_may_open_positions(config.external_fills_may_open_positions())
         .build()
 }
 

@@ -155,6 +155,9 @@ pub struct SandboxExecutionClientConfig {
     /// The queue-priority reset policy for successful modify commands.
     #[builder(default)]
     pub order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// If external reconciliation fill reports without a cached order may open or increase positions.
+    #[builder(default)]
+    pub external_fills_may_open_positions: bool,
 }
 
 impl SandboxExecutionClientConfig {

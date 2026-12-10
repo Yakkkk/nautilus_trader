@@ -317,6 +317,7 @@ impl BacktestVenueConfig {
         liquidation_trigger_ratio = None,
         liquidation_cancel_open_orders = None,
         order_priority_reset_policy = None,
+        external_fills_may_open_positions = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -360,6 +361,7 @@ impl BacktestVenueConfig {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: Option<bool>,
         order_priority_reset_policy: Option<OrderPriorityResetPolicy>,
+        external_fills_may_open_positions: Option<bool>,
     ) -> pyo3::PyResult<Self> {
         let oms_type = enum_from_python(oms_type)?;
         let account_type = enum_from_python(account_type)?;
@@ -428,6 +430,7 @@ impl BacktestVenueConfig {
             .maybe_liquidation_enabled(liquidation_enabled)
             .maybe_liquidation_trigger_ratio(liquidation_trigger_ratio)
             .maybe_liquidation_cancel_open_orders(liquidation_cancel_open_orders)
+            .maybe_external_fills_may_open_positions(external_fills_may_open_positions)
             .build()
             .map_err(config_error_to_pyvalue_err)
     }
@@ -650,6 +653,12 @@ impl BacktestVenueConfig {
     #[pyo3(name = "liquidation_cancel_open_orders")]
     fn py_liquidation_cancel_open_orders(&self) -> bool {
         self.liquidation_cancel_open_orders()
+    }
+
+    #[getter]
+    #[pyo3(name = "external_fills_may_open_positions")]
+    fn py_external_fills_may_open_positions(&self) -> bool {
+        self.external_fills_may_open_positions()
     }
 
     fn __repr__(&self) -> String {

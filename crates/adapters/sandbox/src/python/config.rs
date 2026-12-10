@@ -70,6 +70,7 @@ impl SandboxExecutionClientConfig {
         oto_full_trigger = false,
         price_protection_points = None,
         order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+        external_fills_may_open_positions = false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -101,6 +102,7 @@ impl SandboxExecutionClientConfig {
         oto_full_trigger: bool,
         price_protection_points: Option<u32>,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        external_fills_may_open_positions: bool,
     ) -> PyResult<Self> {
         // Generate the default account ID from the venue
         let account_id =
@@ -151,6 +153,7 @@ impl SandboxExecutionClientConfig {
             oto_full_trigger,
             price_protection_points: price_protection_points.unwrap_or(0),
             order_priority_reset_policy,
+            external_fills_may_open_positions,
         };
 
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -307,5 +310,10 @@ impl SandboxExecutionClientConfig {
     #[getter]
     fn price_protection_points(&self) -> u32 {
         self.price_protection_points
+    }
+
+    #[getter]
+    fn external_fills_may_open_positions(&self) -> bool {
+        self.external_fills_may_open_positions
     }
 }

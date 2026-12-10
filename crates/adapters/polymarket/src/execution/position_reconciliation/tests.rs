@@ -50,22 +50,26 @@ use super::{
     PositionOperationRequest, PositionReconciliation, ReconciliationInner, SplitRequest,
     TrackedLeg, TrackedOperation, TrackedPositionLeg,
     effects::{
-        CONVERT_SIGNAL_NAME, MERGE_SIGNAL_NAME, OperationEffect, SPLIT_SIGNAL_NAME, SignalPayload,
-        position_operation_trade_id,
+        CONVERT_SIGNAL_NAME, FAILED_SIGNAL_NAME, MERGE_SIGNAL_NAME, OperationEffect,
+        SPLIT_SIGNAL_NAME, SignalPayload, position_operation_trade_id,
     },
     neg_risk::discover_convert_minted_legs,
 };
 use crate::{
     common::{
         consts::{MARKET_VERSION_KEY, MARKET_VERSION_V2},
-        credential::Credential,
+        credential::{Credential, RelayerApiKey},
         enums::{PolymarketSignatureType, PolymarketTradeStatus},
     },
     execution::{
         collateral::{AppliedBalance, CollateralLocks},
         settlement::{AdmittedLeg, AdmittedTrade, SettlementRegistry},
     },
-    http::{clob::PolymarketClobHttpClient, query::AssetType, relayer::RelayerTransactionState},
+    http::{
+        clob::PolymarketClobHttpClient,
+        query::AssetType,
+        relayer::{PolymarketRelayerHttpClient, RelayerTransactionState},
+    },
     positions::calldata::parse_v2_neg_risk_condition,
     signing::eip712::parse_bytes32,
 };
@@ -279,7 +283,7 @@ async fn split_with_single_scoped_leg_retires_and_preserves_full_signal_payload(
     }
 
     guard
-        .finish("tx-scoped-split", &RelayerTransactionState::Confirmed)
+        .finish("tx-scoped-split", &RelayerTransactionState::Confirmed, None)
         .await;
 
     let mut signal_payload = None;
@@ -689,7 +693,7 @@ fn test_position_reconciliation_is_current_pauses_unapplied_operation_legs() {
     );
     assert!(!state.position_reconciliation_is_current(cmd_before_fail, (yes_id, account_id)));
 
-    state.fail_transaction("tx-fail");
+    state.fail_transaction_with_signal("tx-fail", "STATE_FAILED", None);
     let cmd_after_fail = UUID4::new();
     let rev_after_fail = state.inner.lock().revision;
     state.record_report(
@@ -779,6 +783,8 @@ async fn test_record_report_retires_only_post_completion_covered_legs() {
                 neg_risk_market_id: nrm_bytes,
                 burned_conditions,
             },
+            market_version: "v1",
+            burned_condition_ids: vec![cid0.clone()],
             burned_legs: vec![TrackedPositionLeg {
                 instrument_id: no0_id,
                 token_id: "101".to_string(),
@@ -799,7 +805,7 @@ async fn test_record_report_retires_only_post_completion_covered_legs() {
 
     state.inner.lock().operations.get_mut(&1).unwrap().phase = OperationPhase::FastPath;
     guard
-        .finish("tx-retire", &RelayerTransactionState::Confirmed)
+        .finish("tx-retire", &RelayerTransactionState::Confirmed, None)
         .await;
 
     let all_legs = AHashSet::from([no0_id, yes1_id]);
@@ -931,6 +937,8 @@ async fn test_convert_burn_leg_clamps_to_cached_quantity() {
                 neg_risk_market_id: nrm_bytes,
                 burned_conditions,
             },
+            market_version: "v1",
+            burned_condition_ids: vec![cid0.clone(), cid1.clone()],
             burned_legs: vec![
                 TrackedPositionLeg {
                     instrument_id: no0_id,
@@ -949,7 +957,7 @@ async fn test_convert_burn_leg_clamps_to_cached_quantity() {
         .unwrap();
 
     guard
-        .finish("tx-burn-clamp", &RelayerTransactionState::Confirmed)
+        .finish("tx-burn-clamp", &RelayerTransactionState::Confirmed, None)
         .await;
 
     let mut fills = Vec::new();
@@ -1078,6 +1086,8 @@ async fn test_convert_pre_signal_refresh_failure_defers_and_retries_on_begin_rep
                 neg_risk_market_id: nrm,
                 burned_conditions: AHashSet::new(),
             },
+            market_version: "v1",
+            burned_condition_ids: Vec::new(),
             burned_legs: vec![burned_leg.clone()],
             amount: dec!(10),
             pusd_credit: dec!(10),
@@ -1086,7 +1096,7 @@ async fn test_convert_pre_signal_refresh_failure_defers_and_retries_on_begin_rep
 
     // Confirm while CLOB /balance-allowance/update fails -> stays Confirmed, no overlay or signal
     guard
-        .finish("tx-convert-1", &RelayerTransactionState::Confirmed)
+        .finish("tx-convert-1", &RelayerTransactionState::Confirmed, None)
         .await;
     assert_eq!(
         state.inner.lock().operations[&1].phase,
@@ -1278,6 +1288,8 @@ async fn test_convert_projects_cost_conserving_fill_reports_before_signal() {
                 neg_risk_market_id: nrm_bytes,
                 burned_conditions,
             },
+            market_version: "v1",
+            burned_condition_ids: vec![cid0.clone(), cid1.clone()],
             burned_legs: vec![
                 TrackedPositionLeg {
                     instrument_id: no0_id,
@@ -1296,7 +1308,7 @@ async fn test_convert_projects_cost_conserving_fill_reports_before_signal() {
         .unwrap();
 
     guard
-        .finish("tx-convert-proj", &RelayerTransactionState::Confirmed)
+        .finish("tx-convert-proj", &RelayerTransactionState::Confirmed, None)
         .await;
 
     let mut fills = Vec::new();
@@ -1471,6 +1483,8 @@ async fn test_convert_collateral_ticket_precedes_clob_refresh() {
                 neg_risk_market_id: nrm,
                 burned_conditions: AHashSet::new(),
             },
+            market_version: "v1",
+            burned_condition_ids: Vec::new(),
             burned_legs: vec![
                 TrackedPositionLeg {
                     instrument_id: InstrumentId::from("0x11-no0.POLYMARKET"),
@@ -1492,6 +1506,7 @@ async fn test_convert_collateral_ticket_precedes_clob_refresh() {
         .finish(
             "tx-convert-happens-before",
             &RelayerTransactionState::Confirmed,
+            None,
         )
         .await;
 
@@ -1678,6 +1693,8 @@ async fn test_convert_superseded_collateral_refresh_retry_and_exhaustion(
                 neg_risk_market_id: nrm_bytes,
                 burned_conditions,
             },
+            market_version: "v1",
+            burned_condition_ids: vec![cid0.clone(), cid1.clone()],
             burned_legs: vec![
                 TrackedPositionLeg {
                     instrument_id: no0_id,
@@ -1696,7 +1713,11 @@ async fn test_convert_superseded_collateral_refresh_retry_and_exhaustion(
         .unwrap();
 
     guard
-        .finish("tx-convert-superseded", &RelayerTransactionState::Confirmed)
+        .finish(
+            "tx-convert-superseded",
+            &RelayerTransactionState::Confirmed,
+            None,
+        )
         .await;
 
     assert_eq!(collateral_updates.load(Ordering::Acquire), 2);
@@ -1823,6 +1844,7 @@ async fn test_split_debit_rolls_back_atomically_when_emitter_fails() {
         .finish(
             "tx-split-closed-emitter",
             &RelayerTransactionState::Confirmed,
+            None,
         )
         .await;
 
@@ -2025,7 +2047,7 @@ async fn test_merge_projects_burn_fills_at_half_dollar_and_refreshes_collateral(
         .unwrap();
 
     guard
-        .finish("tx-merge-1", &RelayerTransactionState::Confirmed)
+        .finish("tx-merge-1", &RelayerTransactionState::Confirmed, None)
         .await;
 
     {
@@ -2216,7 +2238,7 @@ async fn test_merge_clamps_burn_fills_when_cached_quantity_is_partial_or_absent(
         .unwrap();
 
     guard
-        .finish("tx-merge-clamp", &RelayerTransactionState::Confirmed)
+        .finish("tx-merge-clamp", &RelayerTransactionState::Confirmed, None)
         .await;
 
     let mut fills = Vec::new();
@@ -2394,7 +2416,7 @@ async fn test_merge_defers_signal_when_clob_refresh_fails_until_periodic_retry()
 
     // Confirm while CLOB /balance-allowance/update fails -> stays Confirmed with zero events
     guard
-        .finish("tx-merge-retry", &RelayerTransactionState::Confirmed)
+        .finish("tx-merge-retry", &RelayerTransactionState::Confirmed, None)
         .await;
     assert_eq!(
         state.inner.lock().operations[&1].phase,
@@ -2457,4 +2479,656 @@ async fn test_merge_defers_signal_when_clob_refresh_fails_until_periodic_retry()
     assert!(events.try_recv().is_err());
 
     server.abort();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_position_op_failed_signal_emits_once_on_immediate_fast_path_and_periodic_failures() {
+    use axum::extract::Path;
+
+    let responses = Arc::new(Mutex::new(
+        HashMap::<String, (StatusCode, serde_json::Value)>::from([
+            (
+                "tx-fast-invalid".to_string(),
+                (
+                    StatusCode::OK,
+                    json!({
+                        "transaction_id": "tx-fast-invalid",
+                        "state": "STATE_INVALID",
+                        "error_msg": "bad nonce"
+                    }),
+                ),
+            ),
+            (
+                "tx-fast-query-err".to_string(),
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"error": "transaction not found"}),
+                ),
+            ),
+            (
+                "tx-periodic-failed".to_string(),
+                (
+                    StatusCode::OK,
+                    json!({
+                        "transaction_id": "tx-periodic-failed",
+                        "state": "STATE_FAILED",
+                        "error_msg": "out of gas"
+                    }),
+                ),
+            ),
+            (
+                "tx-periodic-query-err".to_string(),
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "malformed transaction id"}),
+                ),
+            ),
+        ]),
+    ));
+
+    let router = Router::new().route(
+        "/v1/account/transactions/{id}",
+        get({
+            let responses = Arc::clone(&responses);
+            move |Path(id): Path<String>| {
+                let responses = Arc::clone(&responses);
+                async move {
+                    let (status, body) = responses.lock().get(&id).cloned().unwrap_or((
+                        StatusCode::OK,
+                        json!({"transaction_id": id, "state": "STATE_NEW"}),
+                    ));
+                    (status, Json(body)).into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::runtime::Handle::current()
+        .spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let relayer = PolymarketRelayerHttpClient::new(
+        RelayerApiKey::new(
+            "relayer-key".into(),
+            "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        )
+        .unwrap(),
+        Some(format!("http://{addr}")),
+        5,
+    )
+    .unwrap();
+
+    let account_id = AccountId::from("POLYMARKET-001");
+    let nrm_hex = format!("0x{}00", "aa".repeat(31));
+    let nrm_bytes = parse_bytes32(&nrm_hex, "neg_risk_market_id").unwrap();
+    let cid0 = format!("0x{}00", "11".repeat(31));
+    let cid1 = format!("0x{}01", "11".repeat(31));
+    let split_cid = format!("0x{}", "cc".repeat(32));
+    let merge_cid = format!("0x{}", "dd".repeat(32));
+
+    let no0_id = InstrumentId::from(format!("{cid0}-101.POLYMARKET").as_str());
+    let no1_id = InstrumentId::from(format!("{cid1}-201.POLYMARKET").as_str());
+    let split_yes_id = InstrumentId::from(format!("{split_cid}-301.POLYMARKET").as_str());
+    let split_no_id = InstrumentId::from(format!("{split_cid}-302.POLYMARKET").as_str());
+    let merge_yes_id = InstrumentId::from(format!("{merge_cid}-401.POLYMARKET").as_str());
+    let merge_no_id = InstrumentId::from(format!("{merge_cid}-402.POLYMARKET").as_str());
+
+    let settlement = Arc::new(SettlementRegistry::new(account_id));
+    let collateral = Arc::new(Mutex::new(CollateralLocks::default()));
+    let mut emitter = ExecutionEventEmitter::new(
+        get_atomic_clock_realtime(),
+        TraderId::from("TRADER-001"),
+        account_id,
+        AccountType::Cash,
+        Some(Currency::pUSD()),
+    );
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    emitter.set_sender(sender);
+
+    let state = Arc::new(PositionReconciliation {
+        account_id,
+        deposit_wallet: Address::ZERO,
+        inner: Mutex::new(ReconciliationInner {
+            active: true,
+            ..ReconciliationInner::default()
+        }),
+        relayer: Mutex::new(Some(relayer)),
+        http_client: None,
+        signature_type: PolymarketSignatureType::Poly1271,
+        token_instruments: Arc::new(AtomicMap::new()),
+        load_ids: None,
+        cached_positions: Mutex::new(AHashMap::new()),
+        collateral_locks: collateral,
+        settlement,
+        emitter,
+    });
+
+    // Helper to assert that a single failure signal matches expected DataType and JSON payload
+    let recv_failed_signal = |events: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>| {
+        let event = events
+            .try_recv()
+            .expect("expected polymarket_position_op_failed signal");
+        let ExecutionEvent::Data(data) = event else {
+            panic!("expected CustomData signal event");
+        };
+        assert_eq!(
+            data.data_type.type_name(),
+            "SignalPolymarket_Position_Op_Failed"
+        );
+        let signal = data
+            .data
+            .as_ref()
+            .as_any()
+            .downcast_ref::<Signal>()
+            .expect("expected Signal payload");
+        assert_eq!(signal.name.as_str(), FAILED_SIGNAL_NAME);
+        assert!(
+            events.try_recv().is_err(),
+            "expected exactly one failure signal"
+        );
+        serde_json::from_str::<serde_json::Value>(&signal.value).unwrap()
+    };
+
+    // 1. Pre-submit Drop (armed == true) must remain silent and unpause reconciliation
+    {
+        let _guard = state
+            .begin_operation(PositionOperationRequest::Split(SplitRequest {
+                condition_id: split_cid.clone(),
+                legs: vec![
+                    TrackedPositionLeg {
+                        instrument_id: split_yes_id,
+                        token_id: "301".to_string(),
+                        asset_type: AssetType::Conditional,
+                    },
+                    TrackedPositionLeg {
+                        instrument_id: split_no_id,
+                        token_id: "302".to_string(),
+                        asset_type: AssetType::Conditional,
+                    },
+                ],
+                amount: dec!(5),
+            }))
+            .unwrap();
+    }
+    assert!(state.inner.lock().operations.is_empty());
+    assert!(events.try_recv().is_err());
+
+    let cmd_after_drop = UUID4::new();
+    let rev_after_drop = state.inner.lock().revision;
+    state.record_report(
+        cmd_after_drop,
+        rev_after_drop,
+        &AHashSet::new(),
+        AHashSet::new(),
+    );
+    assert!(state.position_reconciliation_is_current(cmd_after_drop, (split_yes_id, account_id)));
+
+    // 2. Immediate finish failure on Convert preserves deterministic burned_condition_ids order
+    let burned_conditions = AHashSet::from([
+        parse_bytes32(&cid0, "condition_id").unwrap(),
+        parse_bytes32(&cid1, "condition_id").unwrap(),
+    ]);
+    let mut convert_guard = state
+        .begin_operation(PositionOperationRequest::Convert(ConvertRequest {
+            group: ConvertGroup::V1 {
+                neg_risk_market_id: nrm_bytes,
+                burned_conditions: burned_conditions.clone(),
+            },
+            market_version: "v1",
+            burned_condition_ids: vec![cid1.clone(), cid0.clone()],
+            burned_legs: vec![
+                TrackedPositionLeg {
+                    instrument_id: no1_id,
+                    token_id: "201".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+                TrackedPositionLeg {
+                    instrument_id: no0_id,
+                    token_id: "101".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+            ],
+            amount: dec!(25),
+            pusd_credit: dec!(25),
+        }))
+        .unwrap();
+
+    convert_guard
+        .finish(
+            "tx-imm-failed",
+            &RelayerTransactionState::Failed,
+            Some("execution reverted"),
+        )
+        .await;
+
+    let payload = recv_failed_signal(&mut events);
+    assert_eq!(payload["account_id"], account_id.to_string());
+    assert_eq!(payload["operation"], "convert");
+    assert_eq!(payload["transaction_id"], "tx-imm-failed");
+    assert_eq!(payload["status"], "STATE_FAILED");
+    assert_eq!(payload["error_msg"], "execution reverted");
+    assert!(payload["condition_id"].is_null());
+    assert_eq!(payload["market_version"], "v1");
+    assert_eq!(payload["group_id"], nrm_hex);
+    assert_eq!(payload["burned_condition_ids"], json!([cid1, cid0]));
+    assert_eq!(payload["amount"], "25");
+
+    let cmd_after_imm = UUID4::new();
+    let rev_after_imm = state.inner.lock().revision;
+    state.record_report(
+        cmd_after_imm,
+        rev_after_imm,
+        &AHashSet::new(),
+        AHashSet::new(),
+    );
+    assert!(state.position_reconciliation_is_current(cmd_after_imm, (no0_id, account_id)));
+    assert!(state.position_reconciliation_is_current(cmd_after_imm, (no1_id, account_id)));
+
+    // Duplicate transaction_id failure must be idempotent (no second signal)
+    let mut dup_guard = state
+        .begin_operation(PositionOperationRequest::Convert(ConvertRequest {
+            group: ConvertGroup::V1 {
+                neg_risk_market_id: nrm_bytes,
+                burned_conditions,
+            },
+            market_version: "v1",
+            burned_condition_ids: vec![cid1.clone(), cid0.clone()],
+            burned_legs: vec![TrackedPositionLeg {
+                instrument_id: no1_id,
+                token_id: "201".to_string(),
+                asset_type: AssetType::Conditional,
+            }],
+            amount: dec!(25),
+            pusd_credit: dec!(25),
+        }))
+        .unwrap();
+    dup_guard
+        .finish(
+            "tx-imm-failed",
+            &RelayerTransactionState::Failed,
+            Some("execution reverted"),
+        )
+        .await;
+    assert!(events.try_recv().is_err());
+
+    // 3. FastPath failure (STATE_INVALID) on Split
+    let mut fast_split_guard = state
+        .begin_operation(PositionOperationRequest::Split(SplitRequest {
+            condition_id: split_cid.clone(),
+            legs: vec![
+                TrackedPositionLeg {
+                    instrument_id: split_yes_id,
+                    token_id: "301".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+                TrackedPositionLeg {
+                    instrument_id: split_no_id,
+                    token_id: "302".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+            ],
+            amount: dec!(10),
+        }))
+        .unwrap();
+    fast_split_guard
+        .finish("tx-fast-invalid", &RelayerTransactionState::New, None)
+        .await;
+
+    let fast_event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for fast-path failed signal")
+        .expect("channel closed");
+    let ExecutionEvent::Data(fast_data) = fast_event else {
+        panic!("expected CustomData signal event");
+    };
+    assert_eq!(
+        fast_data.data_type.type_name(),
+        "SignalPolymarket_Position_Op_Failed"
+    );
+    let fast_signal = fast_data
+        .data
+        .as_ref()
+        .as_any()
+        .downcast_ref::<Signal>()
+        .unwrap();
+    assert_eq!(fast_signal.name.as_str(), FAILED_SIGNAL_NAME);
+    let fast_payload = serde_json::from_str::<serde_json::Value>(&fast_signal.value).unwrap();
+    assert_eq!(fast_payload["operation"], "split");
+    assert_eq!(fast_payload["transaction_id"], "tx-fast-invalid");
+    assert_eq!(fast_payload["status"], "STATE_INVALID");
+    assert_eq!(fast_payload["error_msg"], "bad nonce");
+    assert_eq!(fast_payload["condition_id"], split_cid);
+    assert!(fast_payload["market_version"].is_null());
+    assert!(fast_payload["group_id"].is_null());
+    assert!(fast_payload["burned_condition_ids"].is_null());
+    assert_eq!(fast_payload["amount"], "10");
+
+    let cmd_after_fast = UUID4::new();
+    let rev_after_fast = state.inner.lock().revision;
+    state.record_report(
+        cmd_after_fast,
+        rev_after_fast,
+        &AHashSet::new(),
+        AHashSet::new(),
+    );
+    assert!(state.position_reconciliation_is_current(cmd_after_fast, (split_yes_id, account_id)));
+
+    // 4. FastPath non-retryable query error (QUERY_ERROR) on Merge
+    let mut fast_merge_guard = state
+        .begin_operation(PositionOperationRequest::Merge(MergeRequest {
+            condition_id: merge_cid.clone(),
+            legs: vec![
+                TrackedPositionLeg {
+                    instrument_id: merge_yes_id,
+                    token_id: "401".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+                TrackedPositionLeg {
+                    instrument_id: merge_no_id,
+                    token_id: "402".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+            ],
+            amount: dec!(7),
+        }))
+        .unwrap();
+    fast_merge_guard
+        .finish("tx-fast-query-err", &RelayerTransactionState::New, None)
+        .await;
+
+    let query_event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for fast-path query error signal")
+        .expect("channel closed");
+    let ExecutionEvent::Data(query_data) = query_event else {
+        panic!("expected CustomData signal event");
+    };
+    let query_signal = query_data
+        .data
+        .as_ref()
+        .as_any()
+        .downcast_ref::<Signal>()
+        .unwrap();
+    let query_payload = serde_json::from_str::<serde_json::Value>(&query_signal.value).unwrap();
+    assert_eq!(query_payload["operation"], "merge");
+    assert_eq!(query_payload["transaction_id"], "tx-fast-query-err");
+    assert_eq!(query_payload["status"], "QUERY_ERROR");
+    assert!(
+        query_payload["error_msg"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(query_payload["condition_id"], merge_cid);
+    assert_eq!(query_payload["amount"], "7");
+
+    // 5. Periodic failures (STATE_FAILED and non-retryable QUERY_ERROR) via begin_report
+    for (tx_id, expected_status, expected_error_substr) in [
+        ("tx-periodic-failed", "STATE_FAILED", "out of gas"),
+        ("tx-periodic-query-err", "QUERY_ERROR", "400"),
+    ] {
+        let mut periodic_guard = state
+            .begin_operation(PositionOperationRequest::Split(SplitRequest {
+                condition_id: split_cid.clone(),
+                legs: vec![TrackedPositionLeg {
+                    instrument_id: split_yes_id,
+                    token_id: "301".to_string(),
+                    asset_type: AssetType::Conditional,
+                }],
+                amount: dec!(3),
+            }))
+            .unwrap();
+        let op_id = periodic_guard.operation_id;
+        periodic_guard.armed = false;
+        {
+            let mut inner = state.inner.lock();
+            let op = inner.operations.get_mut(&op_id).unwrap();
+            op.phase = OperationPhase::Periodic;
+            op.transaction_id = Some(tx_id.to_string());
+        }
+
+        let gate = state.begin_report(UUID4::new()).await;
+        assert!(gate.legs.is_empty());
+        assert!(state.inner.lock().operations.is_empty());
+
+        let periodic_payload = recv_failed_signal(&mut events);
+        assert_eq!(periodic_payload["transaction_id"], tx_id);
+        assert_eq!(periodic_payload["status"], expected_status);
+        assert!(
+            periodic_payload["error_msg"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(expected_error_substr)),
+            "unexpected error_msg: {}",
+            periodic_payload["error_msg"],
+        );
+
+        state.record_report(
+            gate.command_id,
+            gate.revision,
+            &AHashSet::new(),
+            AHashSet::new(),
+        );
+        assert!(
+            state.position_reconciliation_is_current(gate.command_id, (split_yes_id, account_id))
+        );
+    }
+
+    // Subsequent begin_report emits nothing
+    state.begin_report(UUID4::new()).await;
+    assert!(events.try_recv().is_err());
+
+    server.abort();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_convert_sub_cent_multi_leg_cost_conservation_and_zero_residual() {
+    let account_id = AccountId::from("POLYMARKET-001");
+    let nrm_hex = format!("0x{}00", "bb".repeat(31));
+    let nrm_bytes = parse_bytes32(&nrm_hex, "neg_risk_market_id").unwrap();
+
+    let make_bo = |cid: &str, token: &str, outcome: &str, idx: u8| {
+        let mut bo = binary_option();
+        bo.id = InstrumentId::from(format!("{cid}-{token}.POLYMARKET").as_str());
+        bo.raw_symbol = Symbol::from(token);
+        bo.outcome = Some(Ustr::from(outcome));
+        bo.price_precision = 4;
+        bo.price_increment = Price::from("0.0100");
+        bo.info = Some(Params::new(
+            [
+                (MARKET_VERSION_KEY.to_string(), json!("v1")),
+                ("condition_id".to_string(), json!(cid)),
+                (
+                    "question_id".to_string(),
+                    json!(format!("0x{}{idx:02x}", "bb".repeat(31))),
+                ),
+            ]
+            .into(),
+        ));
+        InstrumentAny::BinaryOption(bo)
+    };
+
+    // Case A: 10-outcome event, burn 1 NO leg at 0.05 -> allocate $0.05 across 9 minted YES legs
+    let cids: Vec<String> = (0_u8..10)
+        .map(|i| format!("0x{}{i:02x}", "22".repeat(31)))
+        .collect();
+    let token_instruments = Arc::new(AtomicMap::new());
+    let no0 = make_bo(&cids[0], "1000", "No", 0);
+    let no0_id = no0.id();
+    token_instruments.insert(Ustr::from("1000"), no0);
+
+    for (idx, cid) in cids.iter().enumerate().skip(1) {
+        let yes_token = format!("{}", 1000 + idx * 10);
+        let no_token = format!("{}", 1000 + idx * 10 + 1);
+        token_instruments.insert(
+            Ustr::from(&yes_token),
+            make_bo(cid, &yes_token, "Yes", idx as u8),
+        );
+        token_instruments.insert(
+            Ustr::from(&no_token),
+            make_bo(cid, &no_token, "No", idx as u8),
+        );
+    }
+
+    let settlement = Arc::new(SettlementRegistry::new(account_id));
+    let collateral = Arc::new(Mutex::new(CollateralLocks::default()));
+    let mut emitter = ExecutionEventEmitter::new(
+        get_atomic_clock_realtime(),
+        TraderId::from("TRADER-001"),
+        account_id,
+        AccountType::Cash,
+        Some(Currency::pUSD()),
+    );
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    emitter.set_sender(sender);
+
+    let state = Arc::new(PositionReconciliation {
+        account_id,
+        deposit_wallet: Address::ZERO,
+        inner: Mutex::new(ReconciliationInner {
+            active: true,
+            ..ReconciliationInner::default()
+        }),
+        relayer: Mutex::new(None),
+        http_client: None,
+        signature_type: PolymarketSignatureType::Poly1271,
+        token_instruments: Arc::clone(&token_instruments),
+        load_ids: None,
+        cached_positions: Mutex::new(AHashMap::from([(
+            no0_id,
+            CachedPositionSnapshot {
+                quantity: dec!(10),
+                avg_px_open: Some(dec!(0.05)),
+            },
+        )])),
+        collateral_locks: Arc::clone(&collateral),
+        settlement: Arc::clone(&settlement),
+        emitter,
+    });
+
+    let mut guard = state
+        .begin_operation(PositionOperationRequest::Convert(ConvertRequest {
+            group: ConvertGroup::V1 {
+                neg_risk_market_id: nrm_bytes,
+                burned_conditions: AHashSet::from([
+                    parse_bytes32(&cids[0], "condition_id").unwrap()
+                ]),
+            },
+            market_version: "v1",
+            burned_condition_ids: vec![cids[0].clone()],
+            burned_legs: vec![TrackedPositionLeg {
+                instrument_id: no0_id,
+                token_id: "1000".to_string(),
+                asset_type: AssetType::Conditional,
+            }],
+            amount: dec!(10),
+            pusd_credit: Decimal::ZERO,
+        }))
+        .unwrap();
+
+    guard
+        .finish("tx-sub-cent", &RelayerTransactionState::Confirmed, None)
+        .await;
+
+    let mut minted_prices = Vec::new();
+    let mut burned_prices = Vec::new();
+
+    while let Ok(event) = events.try_recv() {
+        if let ExecutionEvent::Report(ExecutionReport::Fill(report)) = event {
+            if report.order_side == OrderSide::Buy {
+                minted_prices.push(report.last_px.as_decimal());
+            } else {
+                burned_prices.push(report.last_px.as_decimal());
+            }
+        }
+    }
+
+    assert_eq!(burned_prices, vec![dec!(0.0500)]);
+    assert_eq!(minted_prices.len(), 9);
+    assert_eq!(
+        minted_prices,
+        vec![
+            dec!(0.0056),
+            dec!(0.0056),
+            dec!(0.0056),
+            dec!(0.0056),
+            dec!(0.0056),
+            dec!(0.0055),
+            dec!(0.0055),
+            dec!(0.0055),
+            dec!(0.0055),
+        ]
+    );
+    assert_eq!(minted_prices.iter().copied().sum::<Decimal>(), dec!(0.0500));
+
+    // Case B: arbitrage excess pUSD release (2 burned NO legs at 0.45 each, 1.00 pUSD credit/share) -> residual == 0
+    let no1_id = InstrumentId::from(format!("{}-1011.POLYMARKET", cids[1]).as_str());
+    state.sync_cached_positions(AHashMap::from([
+        (
+            no0_id,
+            CachedPositionSnapshot {
+                quantity: dec!(10),
+                avg_px_open: Some(dec!(0.45)),
+            },
+        ),
+        (
+            no1_id,
+            CachedPositionSnapshot {
+                quantity: dec!(10),
+                avg_px_open: Some(dec!(0.45)),
+            },
+        ),
+    ]));
+
+    let mut arb_guard = state
+        .begin_operation(PositionOperationRequest::Convert(ConvertRequest {
+            group: ConvertGroup::V1 {
+                neg_risk_market_id: nrm_bytes,
+                burned_conditions: AHashSet::from([
+                    parse_bytes32(&cids[0], "condition_id").unwrap(),
+                    parse_bytes32(&cids[1], "condition_id").unwrap(),
+                ]),
+            },
+            market_version: "v1",
+            burned_condition_ids: vec![cids[0].clone(), cids[1].clone()],
+            burned_legs: vec![
+                TrackedPositionLeg {
+                    instrument_id: no0_id,
+                    token_id: "1000".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+                TrackedPositionLeg {
+                    instrument_id: no1_id,
+                    token_id: "1011".to_string(),
+                    asset_type: AssetType::Conditional,
+                },
+            ],
+            amount: dec!(10),
+            pusd_credit: dec!(10),
+        }))
+        .unwrap();
+
+    arb_guard
+        .finish(
+            "tx-zero-residual",
+            &RelayerTransactionState::Confirmed,
+            None,
+        )
+        .await;
+
+    let mut zero_minted_prices = Vec::new();
+
+    while let Ok(event) = events.try_recv() {
+        if let ExecutionEvent::Report(ExecutionReport::Fill(report)) = event
+            && report.order_side == OrderSide::Buy
+        {
+            zero_minted_prices.push(report.last_px.as_decimal());
+        }
+    }
+
+    assert_eq!(zero_minted_prices.len(), 8);
+    assert!(
+        zero_minted_prices.iter().all(|px| *px == Decimal::ZERO),
+        "expected all minted fills to be 0.0000, was {zero_minted_prices:?}",
+    );
 }

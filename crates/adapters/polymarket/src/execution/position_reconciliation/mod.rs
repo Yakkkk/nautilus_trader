@@ -31,7 +31,7 @@ use alloy_primitives::Address;
 use anyhow::Context;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
-use nautilus_core::{UUID4, UnixNanos, collections::AtomicMap};
+use nautilus_core::{UUID4, UnixNanos, collections::AtomicMap, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::PositionSide,
@@ -44,6 +44,7 @@ use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
+pub use self::effects::FAILED_SIGNAL_NAME;
 pub(crate) use self::neg_risk::ConvertGroup;
 use self::{
     effects::{EffectOutcome, OperationEffect, SignalPayload},
@@ -108,6 +109,7 @@ struct ReconciliationInner {
     operations: AHashMap<u64, TrackedOperation>,
     leg_revisions: AHashMap<InstrumentId, u64>,
     completed_transactions: AHashSet<String>,
+    failed_transactions: AHashSet<String>,
     commands: IndexMap<UUID4, CommandState>,
 }
 
@@ -168,6 +170,8 @@ pub(crate) struct MergeRequest {
 #[derive(Debug)]
 pub(crate) struct ConvertRequest {
     pub(crate) group: ConvertGroup,
+    pub(crate) market_version: &'static str,
+    pub(crate) burned_condition_ids: Vec<String>,
     pub(crate) burned_legs: Vec<TrackedPositionLeg>,
     pub(crate) amount: Decimal,
     pub(crate) pusd_credit: Decimal,
@@ -461,6 +465,8 @@ impl PositionReconciliation {
             }
             PositionOperationRequest::Convert(ConvertRequest {
                 group,
+                market_version,
+                burned_condition_ids,
                 burned_legs,
                 amount,
                 pusd_credit,
@@ -501,6 +507,8 @@ impl PositionReconciliation {
                     signal: SignalPayload::convert(
                         self.account_id,
                         group_id,
+                        market_version,
+                        burned_condition_ids,
                         burned_legs,
                         minted_legs,
                         amount,
@@ -602,7 +610,11 @@ impl PositionReconciliation {
                             self.confirm_transaction(&transaction_id).await;
                         }
                         RelayerTransactionState::Failed | RelayerTransactionState::Invalid => {
-                            self.fail_transaction(&transaction_id);
+                            self.fail_transaction_with_signal(
+                                &transaction_id,
+                                transaction.state.as_str(),
+                                transaction.error_msg.as_deref(),
+                            );
                         }
                         _ => {}
                     },
@@ -610,7 +622,12 @@ impl PositionReconciliation {
                         log::warn!(
                             "Position transaction {transaction_id} status query failed with non-retryable error: {e}"
                         );
-                        self.fail_transaction(&transaction_id);
+                        let error_msg = e.to_string();
+                        self.fail_transaction_with_signal(
+                            &transaction_id,
+                            "QUERY_ERROR",
+                            Some(&error_msg),
+                        );
                     }
                     Ok(Err(e)) => {
                         log::debug!(
@@ -877,23 +894,112 @@ impl PositionReconciliation {
         }
     }
 
-    fn fail_transaction(&self, transaction_id: &str) {
-        let mut inner = self.inner.lock();
-        let operation_ids = inner
-            .operations
-            .iter()
-            .filter(|(_, operation)| {
-                operation.transaction_id.as_deref() == Some(transaction_id)
-                    && matches!(
+    fn fail_operation_with_signal(
+        &self,
+        operation_id: u64,
+        transaction_id: &str,
+        status: &str,
+        error_msg: Option<&str>,
+    ) {
+        let payload = {
+            let mut inner = self.inner.lock();
+            let removable = inner
+                .operations
+                .get(&operation_id)
+                .is_some_and(|operation| {
+                    matches!(
                         operation.phase,
                         OperationPhase::FastPath | OperationPhase::Periodic
                     )
-            })
-            .map(|(operation_id, _)| *operation_id)
-            .collect::<Vec<_>>();
+                });
 
-        for operation_id in operation_ids {
-            discard_operation(&mut inner, operation_id);
+            if !removable {
+                return;
+            }
+
+            let Some(operation) = inner.operations.remove(&operation_id) else {
+                return;
+            };
+            bump_leg_revisions(&mut inner, operation.revision_legs);
+
+            if inner.completed_transactions.contains(transaction_id)
+                || !inner.failed_transactions.insert(transaction_id.to_string())
+            {
+                None
+            } else {
+                Some(
+                    operation
+                        .effect
+                        .signal
+                        .render_failure(transaction_id, status, error_msg),
+                )
+            }
+        };
+
+        if let Some(payload) = payload {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            if let Err(e) = self.emit_signal(FAILED_SIGNAL_NAME, payload, now) {
+                log::warn!(
+                    "Failed to emit {FAILED_SIGNAL_NAME} signal for transaction {transaction_id}: {e}"
+                );
+            }
+        }
+    }
+
+    fn fail_transaction_with_signal(
+        &self,
+        transaction_id: &str,
+        status: &str,
+        error_msg: Option<&str>,
+    ) {
+        let payload = {
+            let mut inner = self.inner.lock();
+            let operation_ids = inner
+                .operations
+                .iter()
+                .filter(|(_, operation)| {
+                    operation.transaction_id.as_deref() == Some(transaction_id)
+                        && matches!(
+                            operation.phase,
+                            OperationPhase::FastPath | OperationPhase::Periodic
+                        )
+                })
+                .map(|(operation_id, _)| *operation_id)
+                .collect::<Vec<_>>();
+
+            let mut rendered = None;
+
+            for operation_id in operation_ids {
+                if let Some(operation) = inner.operations.remove(&operation_id) {
+                    bump_leg_revisions(&mut inner, operation.revision_legs);
+
+                    if rendered.is_none() {
+                        rendered = Some(operation.effect.signal.render_failure(
+                            transaction_id,
+                            status,
+                            error_msg,
+                        ));
+                    }
+                }
+            }
+
+            if rendered.is_some()
+                && !inner.completed_transactions.contains(transaction_id)
+                && inner.failed_transactions.insert(transaction_id.to_string())
+            {
+                rendered
+            } else {
+                None
+            }
+        };
+
+        if let Some(payload) = payload {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            if let Err(e) = self.emit_signal(FAILED_SIGNAL_NAME, payload, now) {
+                log::warn!(
+                    "Failed to emit {FAILED_SIGNAL_NAME} signal for transaction {transaction_id}: {e}"
+                );
+            }
         }
     }
 
@@ -969,7 +1075,12 @@ impl PositionReconciliation {
                             return;
                         }
                         RelayerTransactionState::Failed | RelayerTransactionState::Invalid => {
-                            state.abandon_operation(operation_id);
+                            state.fail_operation_with_signal(
+                                operation_id,
+                                &transaction_id,
+                                transaction.state.as_str(),
+                                transaction.error_msg.as_deref(),
+                            );
                             return;
                         }
                         _ => {}
@@ -978,7 +1089,13 @@ impl PositionReconciliation {
                         log::warn!(
                             "Position transaction {transaction_id} fast-path query failed with non-retryable error: {e}"
                         );
-                        state.abandon_operation(operation_id);
+                        let error_msg = e.to_string();
+                        state.fail_operation_with_signal(
+                            operation_id,
+                            &transaction_id,
+                            "QUERY_ERROR",
+                            Some(&error_msg),
+                        );
                         return;
                     }
                     Ok(Err(e)) => {
@@ -1014,7 +1131,12 @@ pub(crate) struct PositionOperationGuard {
 }
 
 impl PositionOperationGuard {
-    pub(crate) async fn finish(&mut self, transaction_id: &str, state: &RelayerTransactionState) {
+    pub(crate) async fn finish(
+        &mut self,
+        transaction_id: &str,
+        state: &RelayerTransactionState,
+        error_msg: Option<&str>,
+    ) {
         self.armed = false;
 
         match state {
@@ -1024,7 +1146,12 @@ impl PositionOperationGuard {
                     .await;
             }
             RelayerTransactionState::Failed | RelayerTransactionState::Invalid => {
-                self.state.abandon_operation(self.operation_id);
+                self.state.fail_operation_with_signal(
+                    self.operation_id,
+                    transaction_id,
+                    state.as_str(),
+                    error_msg,
+                );
             }
             _ => {
                 self.state
@@ -1046,6 +1173,7 @@ fn clear_inner(inner: &mut ReconciliationInner) {
     inner.operations.clear();
     inner.leg_revisions.clear();
     inner.completed_transactions.clear();
+    inner.failed_transactions.clear();
     inner.commands.clear();
     inner.revision = inner.revision.saturating_add(1);
     inner.generation = inner.generation.saturating_add(1);

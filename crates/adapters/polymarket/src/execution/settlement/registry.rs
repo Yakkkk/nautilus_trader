@@ -49,8 +49,8 @@ use ustr::Ustr;
 use super::{
     admission::{AdmittedLeg, AdmittedTrade, TakerFeeBasis, TakerFeeBasisLookup},
     state::{
-        LegApplication, MAX_SETTLEMENT_RECORDS, SettlementAction, SettlementLeg, SettlementRecord,
-        SettlementState, UncertainOrder, UncertainOrderKind,
+        ConfirmedTradeLegSnapshot, LegApplication, MAX_SETTLEMENT_RECORDS, SettlementAction,
+        SettlementLeg, SettlementRecord, SettlementState, UncertainOrder, UncertainOrderKind,
     },
 };
 use crate::common::enums::PolymarketTradeStatus;
@@ -638,6 +638,62 @@ impl SettlementRegistry {
                         SettlementState::StreamConfirmed | SettlementState::RestConfirmed
                     )
             })
+    }
+
+    /// Atomically claims one-time emission of `polymarket_trade_confirmed` for `venue_trade_id`.
+    ///
+    /// Returns `Some((settlement_source, legs))` at most once per `venue_trade_id`, and only when
+    /// the registry is live, neither the client nor the trade is faulted, settlement has reached
+    /// `StreamConfirmed` or `RestConfirmed`, and every recorded leg has left the fill buffer.
+    pub(crate) fn claim_trade_confirmation_signal(
+        &self,
+        venue_trade_id: &str,
+    ) -> Option<(&'static str, Vec<ConfirmedTradeLegSnapshot>)> {
+        let mut inner = self.inner.lock();
+        if !inner.live || inner.client_fault.is_some() {
+            return None;
+        }
+
+        let record = inner.records.get_mut(venue_trade_id)?;
+        if record.hard_fault.is_some() || record.confirmed_signal_emitted || record.legs.is_empty()
+        {
+            return None;
+        }
+
+        let settlement_source = match record.settlement {
+            SettlementState::StreamConfirmed => "stream",
+            SettlementState::RestConfirmed => "rest",
+            SettlementState::Provisional
+            | SettlementState::Quarantined
+            | SettlementState::RestFailed => return None,
+        };
+
+        let all_legs_emitted = record.legs.iter().all(|leg| {
+            !leg.authorized && (leg.application != LegApplication::Absent || leg.report_routed)
+        });
+
+        if !all_legs_emitted {
+            return None;
+        }
+
+        record.confirmed_signal_emitted = true;
+
+        let legs = record
+            .legs
+            .iter()
+            .map(|leg| ConfirmedTradeLegSnapshot {
+                trade_id: leg.trade_id,
+                venue_order_id: leg.venue_order_id,
+                instrument_id: leg.instrument_id,
+                order_side: leg.order_side,
+                liquidity_side: leg.liquidity_side,
+                last_qty: leg.last_qty,
+                last_px: leg.last_px,
+                applied_client_order_id: leg.applied_fill.as_ref().map(|fill| fill.client_order_id),
+            })
+            .collect();
+
+        Some((settlement_source, legs))
     }
 
     /// Returns whether the trade holds a sticky hard fault.
@@ -1679,10 +1735,11 @@ fn ensure_record(inner: &mut RegistryInner, key: &str, admitted_session: u64) ->
         return false;
     }
 
-    inner.records.insert(
-        key.to_string(),
-        SettlementRecord::new(key.to_string(), admitted_session),
-    );
+    let mut record = SettlementRecord::new(key.to_string(), admitted_session);
+    if !inner.live {
+        record.confirmed_signal_emitted = true;
+    }
+    inner.records.insert(key.to_string(), record);
     true
 }
 
@@ -1699,6 +1756,9 @@ fn bind_unbound_legs(inner: &mut RegistryInner, key: &str, legs: &[AdmittedLeg])
             .insert(admitted.trade_id, key.to_string());
 
         if let Some(record) = inner.records.get_mut(key) {
+            if leg.hydrated {
+                record.confirmed_signal_emitted = true;
+            }
             record.legs.push(leg);
         }
     }
@@ -1766,6 +1826,7 @@ fn observed_leg_mut<'a>(
     inner: &'a mut RegistryInner,
     fill: &OrderFilled,
 ) -> Option<&'a mut SettlementLeg> {
+    let hydrated = !inner.live;
     let trade_id = fill.trade_id;
     let key = inner
         .leg_trade_ids
@@ -1779,7 +1840,9 @@ fn observed_leg_mut<'a>(
                 return None;
             }
 
-            inner.unbound_legs.insert(trade_id, observed_leg(fill));
+            inner
+                .unbound_legs
+                .insert(trade_id, observed_leg(fill, hydrated));
         }
 
         return inner.unbound_legs.get_mut(&trade_id);
@@ -1792,7 +1855,7 @@ fn observed_leg_mut<'a>(
     inner.leg_trade_ids.insert(trade_id, key.clone());
     let record = inner.records.get_mut(&key)?;
     if record.leg_by_trade_id(&trade_id).is_none() {
-        record.legs.push(observed_leg(fill));
+        record.legs.push(observed_leg(fill, hydrated));
     }
 
     record.leg_by_trade_id(&trade_id)
@@ -1815,7 +1878,7 @@ fn observed_trade_key(fill: &OrderFilled) -> Option<String> {
     (fill.liquidity_side == LiquiditySide::Taker).then(|| fill.trade_id.to_string())
 }
 
-fn observed_leg(fill: &OrderFilled) -> SettlementLeg {
+fn observed_leg(fill: &OrderFilled, hydrated: bool) -> SettlementLeg {
     SettlementLeg {
         venue_order_id: fill.venue_order_id,
         trade_id: fill.trade_id,
@@ -1835,6 +1898,7 @@ fn observed_leg(fill: &OrderFilled) -> SettlementLeg {
         authorized: false,
         report_routed: false,
         venue_evidence: false,
+        hydrated,
     }
 }
 

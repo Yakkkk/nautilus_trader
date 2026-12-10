@@ -40,17 +40,24 @@
 //! their own emission order. Execution-client confirmation sets drained fill `ts_init` at emission;
 //! dispatch preserves buffered `ts_init`.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use indexmap::IndexMap;
-use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
+use nautilus_common::{
+    cache::fifo::{FifoCache, FifoCacheMap},
+    signal::Signal,
+};
 use nautilus_core::{
-    UUID4, UnixNanos, collections::AtomicMap, string::secret::REDACTED, time::AtomicTime,
+    UUID4, UnixNanos,
+    collections::AtomicMap,
+    string::{conversions::title_case, secret::REDACTED},
+    time::AtomicTime,
 };
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
+    data::{CustomData, DataType},
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
@@ -62,6 +69,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::Serialize;
 use ustr::Ustr;
 
 use super::{
@@ -72,6 +80,7 @@ use super::{
 };
 use crate::{
     common::{
+        consts::TRADE_CONFIRMED_SIGNAL_NAME,
         enums::{
             PolymarketOrderSide, PolymarketOrderStatus, PolymarketOrderType, PolymarketSignerType,
             PolymarketTradeStatus,
@@ -747,8 +756,14 @@ fn dispatch_order_update(
     // (no captured context) buffer until accepted or fall back to reports.
     let context = ctx.order_contexts.get(&venue_order_id);
 
+    let mut drained_trades = Vec::new();
+
     // Emit fills first: a terminal status would otherwise close the order ahead of them
     for fill in buffered_fills {
+        if let Some(correction) = &fill.correction {
+            drained_trades.push(correction.venue_trade_id.clone());
+        }
+
         match context {
             Some(context) => {
                 emit_buffered_order_filled(&context, &fill, ctx);
@@ -774,6 +789,10 @@ fn dispatch_order_update(
 
     if suppress_cancel {
         log::debug!("Suppressing stale cancel for modified venue leg {venue_order_id}");
+
+        for venue_trade_id in &drained_trades {
+            emit_trade_confirmed_signal_if_needed(venue_trade_id, ts_event, ctx);
+        }
         return;
     }
 
@@ -804,6 +823,10 @@ fn dispatch_order_update(
             },
         );
         emit_quantity_normalization_if_ready(venue_order_id, ctx, state);
+    }
+
+    for venue_trade_id in &drained_trades {
+        emit_trade_confirmed_signal_if_needed(venue_trade_id, ts_event, ctx);
     }
 }
 
@@ -1201,8 +1224,12 @@ pub(crate) fn apply_uncertain_order_evidence(
     };
 
     let (_, buffered_fills) = take_status_update_fills(&report, ctx);
+    let mut drained_trades = Vec::new();
 
     for fill in buffered_fills {
+        if let Some(correction) = &fill.correction {
+            drained_trades.push(correction.venue_trade_id.clone());
+        }
         emit_buffered_order_filled(&context, &fill, ctx);
     }
 
@@ -1210,6 +1237,13 @@ pub(crate) fn apply_uncertain_order_evidence(
         || (report.order_status == OrderStatus::Canceled
             && state.suppress_modify_cancel_reemit(venue_order_id))
     {
+        emit_confirmed_signals_for_uncertain_order(
+            venue_order_id,
+            trades,
+            &drained_trades,
+            report.ts_last,
+            ctx,
+        );
         return true;
     }
 
@@ -1230,7 +1264,41 @@ pub(crate) fn apply_uncertain_order_evidence(
         emit_taker_terminal_status(venue_order_id, ctx, report.ts_last);
     }
 
+    emit_confirmed_signals_for_uncertain_order(
+        venue_order_id,
+        trades,
+        &drained_trades,
+        report.ts_last,
+        ctx,
+    );
+
     true
+}
+
+fn emit_confirmed_signals_for_uncertain_order(
+    venue_order_id: VenueOrderId,
+    trades: &[PolymarketTradeReport],
+    drained_trades: &[String],
+    ts_event: UnixNanos,
+    ctx: &WsDispatchContext<'_>,
+) {
+    for trade in trades
+        .iter()
+        .filter(|trade| trade_touches_order(trade, venue_order_id))
+    {
+        if ctx.settlement.authorizes_terminal_bookkeeping(&trade.id) {
+            emit_trade_confirmed_signal_if_needed(&trade.id, ts_event, ctx);
+        }
+    }
+
+    for venue_trade_id in drained_trades {
+        if ctx
+            .settlement
+            .authorizes_terminal_bookkeeping(venue_trade_id)
+        {
+            emit_trade_confirmed_signal_if_needed(venue_trade_id, ts_event, ctx);
+        }
+    }
 }
 
 fn order_trades_block_terminal_bookkeeping(
@@ -1501,6 +1569,118 @@ fn confirm_trade_bookkeeping(
             emit_taker_terminal_status(leg.venue_order_id, ctx, ts_event);
         }
     }
+
+    emit_trade_confirmed_signal_if_needed(&admitted.venue_trade_id, ts_event, ctx);
+}
+
+#[derive(Serialize)]
+struct TradeConfirmedSignalPayload<'a> {
+    account_id: String,
+    venue_trade_id: &'a str,
+    settlement_source: &'static str,
+    legs: Vec<ConfirmedTradeLegPayload>,
+}
+
+#[derive(Serialize)]
+struct ConfirmedTradeLegPayload {
+    trade_id: String,
+    client_order_id: Option<String>,
+    venue_order_id: String,
+    instrument_id: String,
+    order_side: String,
+    liquidity_side: String,
+    last_qty: String,
+    last_px: String,
+}
+
+/// Emits the `polymarket_trade_confirmed` signal once for `venue_trade_id` if settlement has
+/// confirmed and every leg has left the fill buffer.
+pub(crate) fn emit_trade_confirmed_signal(
+    venue_trade_id: &str,
+    ts_event: UnixNanos,
+    settlement: &SettlementRegistry,
+    emitter: &ExecutionEventEmitter,
+    clock: &'static AtomicTime,
+    resolve_client_order_id: impl Fn(&VenueOrderId) -> Option<ClientOrderId>,
+) {
+    let Some((settlement_source, legs)) =
+        settlement.claim_trade_confirmation_signal(venue_trade_id)
+    else {
+        return;
+    };
+
+    let payload = TradeConfirmedSignalPayload {
+        account_id: emitter.account_id().to_string(),
+        venue_trade_id,
+        settlement_source,
+        legs: legs
+            .into_iter()
+            .map(|leg| {
+                let client_order_id = resolve_client_order_id(&leg.venue_order_id)
+                    .or(leg.applied_client_order_id)
+                    .map(|id| id.to_string());
+                ConfirmedTradeLegPayload {
+                    trade_id: leg.trade_id.to_string(),
+                    client_order_id,
+                    venue_order_id: leg.venue_order_id.to_string(),
+                    instrument_id: leg.instrument_id.to_string(),
+                    order_side: leg.order_side.to_string(),
+                    liquidity_side: leg.liquidity_side.to_string(),
+                    last_qty: leg.last_qty.to_string(),
+                    last_px: leg.last_px.to_string(),
+                }
+            })
+            .collect(),
+    };
+
+    let payload_json = match serde_json::to_string(&payload) {
+        Ok(json) => json,
+        Err(e) => {
+            log::warn!(
+                "Failed to serialize {TRADE_CONFIRMED_SIGNAL_NAME} payload for trade {venue_trade_id}: {e}"
+            );
+            return;
+        }
+    };
+
+    let ts_init = clock.get_time_ns();
+    let signal = Signal::new(
+        Ustr::from(TRADE_CONFIRMED_SIGNAL_NAME),
+        payload_json,
+        ts_event,
+        ts_init,
+    );
+    let data_type = DataType::new(
+        &format!("Signal{}", title_case(TRADE_CONFIRMED_SIGNAL_NAME)),
+        None,
+        None,
+    );
+
+    if let Err(e) = emitter.try_send_custom_data(CustomData::new(Arc::new(signal), data_type)) {
+        log::warn!(
+            "Failed to emit {TRADE_CONFIRMED_SIGNAL_NAME} signal for trade {venue_trade_id}: {e}"
+        );
+    }
+}
+
+fn emit_trade_confirmed_signal_if_needed(
+    venue_trade_id: &str,
+    ts_event: UnixNanos,
+    ctx: &WsDispatchContext<'_>,
+) {
+    emit_trade_confirmed_signal(
+        venue_trade_id,
+        ts_event,
+        ctx.settlement,
+        ctx.emitter,
+        ctx.clock,
+        |venue_order_id| {
+            ctx.order_contexts
+                .get(venue_order_id)
+                .map(|context| context.identity.client_order_id)
+                .or_else(|| ctx.pending_submits.client_order_id(venue_order_id))
+        },
+    );
 }
 
 fn emit_promoted_ws_fills(
@@ -1509,12 +1689,21 @@ fn emit_promoted_ws_fills(
     ctx: &WsDispatchContext<'_>,
 ) {
     let context = ctx.order_contexts.get(&venue_order_id);
+    let mut drained_trades = Vec::new();
 
     for fill in buffered_fills {
+        if let Some(correction) = &fill.correction {
+            drained_trades.push((correction.venue_trade_id.clone(), fill.report.ts_event));
+        }
+
         match context {
             Some(context) => emit_buffered_order_filled(&context, &fill, ctx),
             None => emit_buffered_fill_report(fill, ctx),
         }
+    }
+
+    for (venue_trade_id, ts_event) in drained_trades {
+        emit_trade_confirmed_signal_if_needed(&venue_trade_id, ts_event, ctx);
     }
 }
 
@@ -2170,6 +2359,29 @@ mod tests {
         binary.info = Some(Params::new(info));
     }
 
+    fn assert_trade_confirmed_signal(
+        event: ExecutionEvent,
+        expected_venue_trade_id: &str,
+    ) -> serde_json::Value {
+        let ExecutionEvent::Data(custom) = event else {
+            panic!("expected trade confirmed signal, was {event:?}");
+        };
+        assert_eq!(
+            nautilus_common::msgbus::switchboard::get_custom_topic(&custom.data_type),
+            nautilus_common::msgbus::switchboard::get_signal_topic(TRADE_CONFIRMED_SIGNAL_NAME),
+        );
+        let signal = custom
+            .data
+            .as_any()
+            .downcast_ref::<Signal>()
+            .expect("custom data should be a Signal");
+        assert_eq!(signal.name.as_str(), TRADE_CONFIRMED_SIGNAL_NAME);
+        let payload: serde_json::Value =
+            serde_json::from_str(&signal.value).expect("valid JSON signal payload");
+        assert_eq!(payload["venue_trade_id"], expected_venue_trade_id);
+        payload
+    }
+
     fn test_emitter() -> ExecutionEventEmitter {
         ExecutionEventEmitter::new(
             nautilus_core::time::get_atomic_clock_realtime(),
@@ -2268,6 +2480,15 @@ mod tests {
         assert_eq!(fill.order_side, OrderSide::Buy);
         assert_eq!(fill.commission, Some(Money::zero(Currency::pUSD())));
         assert_eq!(admitted.legs[0].commission.as_decimal(), commission);
+
+        if !conflicts {
+            assert_trade_confirmed_signal(
+                receiver
+                    .try_recv()
+                    .expect("expected trade confirmed signal"),
+                &trade.id,
+            );
+        }
         assert!(receiver.try_recv().is_err());
         assert_eq!(
             settlement_state(&settlement, &trade.id),
@@ -2376,6 +2597,12 @@ mod tests {
         let mut confirmed = trade.clone();
         confirmed.status = PolymarketTradeStatus::Confirmed;
         dispatch_user_message(&UserWsMessage::Trade(confirmed.clone()), &ctx, &mut state);
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
+        );
 
         if !refresh_before_stream {
             refresh(dec!(0.01));
@@ -2528,6 +2755,12 @@ mod tests {
         dispatch_user_message(&UserWsMessage::Trade(confirmed), &ctx, &mut state);
 
         assert!(fill.commission.unwrap().is_zero());
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
+        );
         assert!(receiver.try_recv().is_err());
         assert_eq!(
             settlement_state(&settlement, &trade.id),
@@ -2670,6 +2903,14 @@ mod tests {
         if known {
             apply_rest_trade_evidence(&rest, &ctx, &mut state);
 
+            if rest_owned {
+                assert_trade_confirmed_signal(
+                    receiver
+                        .try_recv()
+                        .expect("expected trade confirmed signal"),
+                    &trade.id,
+                );
+            }
             assert!(receiver.try_recv().is_err());
             assert_eq!(
                 settlement_state(&settlement, &trade.id),
@@ -3946,6 +4187,12 @@ mod tests {
         assert_eq!(fill.last_px, Price::from("0.5000"));
         assert_eq!(fill.order_side, OrderSide::Sell);
         assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
+        );
         assert!(receiver.try_recv().is_err());
         assert!(fill_tracker.pending_fills_for(&venue_order_id).is_empty());
         assert_eq!(
@@ -4130,6 +4377,12 @@ mod tests {
         assert_eq!(
             settlement_state(&settlement, &trade.id),
             Some(SettlementState::RestConfirmed)
+        );
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
         );
         assert!(receiver.try_recv().is_err());
 
@@ -4575,11 +4828,17 @@ mod tests {
         );
 
         assert_eq!(canceled, expected_cancel);
+        let confirmed_signals = events
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::Data(_)))
+            .count();
+        assert_eq!(confirmed_signals, fills.len());
         assert_eq!(
             events.len(),
             usize::from(expected_applied && !locally_closed && !replacement_promoted)
                 + fills.len()
                 + expected_cancel
+                + confirmed_signals
         );
     }
 
@@ -4648,6 +4907,12 @@ mod tests {
         assert_eq!(filled.trade_id, TradeId::from(trade.id.as_str()));
         assert_eq!(canceled.client_order_id, ClientOrderId::from("O-IOC"));
         assert_eq!(canceled.venue_order_id, Some(venue_order_id));
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
+        );
         assert!(receiver.try_recv().is_err());
         assert_eq!(
             settlement_state(&settlement, &trade.id),
@@ -4722,6 +4987,12 @@ mod tests {
         assert_eq!(filled.last_qty.as_decimal(), dec!(25));
         assert_eq!(updated.quantity, filled.last_qty);
         assert_eq!(updated.client_order_id, ClientOrderId::from("O-FOK"));
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
+        );
         assert!(receiver.try_recv().is_err());
 
         apply_rest_trade_evidence(&trade, &ctx, &mut state);
@@ -5312,12 +5583,13 @@ mod tests {
         };
 
         assert!(applied);
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         assert_eq!(filled.client_order_id, client_order_id);
         assert_eq!(filled.venue_order_id, venue_order_id);
         assert_eq!(filled.trade_id, TradeId::from(unseen.id.as_str()));
         assert_eq!(filled.last_qty.as_decimal(), dec!(25));
         assert_eq!(filled.last_px.as_decimal(), dec!(0.5));
+        assert_trade_confirmed_signal(events.pop().unwrap(), &unseen.id);
         assert_eq!(
             settlement_state(&settlement, &unseen.id),
             Some(SettlementState::RestConfirmed)
@@ -5608,6 +5880,12 @@ mod tests {
         let commission = filled.commission.expect("tracked fill has commission");
         assert_eq!(commission.as_decimal(), dec!(0.1875));
         assert_eq!(commission.currency, Currency::pUSD());
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade.id,
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -5874,6 +6152,7 @@ mod tests {
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
         assert!(receiver.try_recv().is_err());
 
+        let trade_id = trade.id.clone();
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
         let real_fill = receiver.try_recv().expect("expected confirmed venue fill");
@@ -5892,6 +6171,12 @@ mod tests {
             }
             other => panic!("expected fill then quantity update, was {other:?}"),
         }
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade_id,
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -6194,6 +6479,7 @@ mod tests {
         dispatch_user_message(&UserWsMessage::Order(cancel_order), &ctx, &mut state);
         assert!(receiver.try_recv().is_err());
 
+        let trade_id = trade.id.clone();
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
         match receiver.try_recv().expect("expected late old-leg fill") {
@@ -6204,6 +6490,12 @@ mod tests {
             other => panic!("expected late old-leg fill, was {other:?}"),
         }
 
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade_id,
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -6529,6 +6821,7 @@ mod tests {
                 .is_none()
         );
 
+        let trade_id = trade.id.clone();
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
         match receiver.try_recv().expect("expected replacement update") {
@@ -6556,6 +6849,12 @@ mod tests {
             other => panic!("expected replacement cancel, was {other:?}"),
         }
 
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade_id,
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -6620,6 +6919,7 @@ mod tests {
             Price::from("0.5"),
         ));
 
+        let trade_id = trade.id.clone();
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
         let promoted = receiver.try_recv().expect("expected replacement update");
@@ -6650,6 +6950,12 @@ mod tests {
             other => panic!("expected replacement fill, was {other:?}"),
         }
 
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade_id,
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -7023,11 +7329,18 @@ mod tests {
         let mut state = WsDispatchState::default();
         state.record_reconciled_fill(TradeId::from(trade.id.as_str()), venue_order_id);
 
+        let trade_id = trade.id.clone();
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
         assert_eq!(
             fill_tracker.get_cumulative_filled(&venue_order_id),
             Some(Quantity::from("25")),
+        );
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade_id,
         );
         assert!(receiver.try_recv().is_err());
         // The reconciliation report already delivered the leg, so it does not block reports
@@ -7092,8 +7405,15 @@ mod tests {
         dispatch_user_message(&UserWsMessage::Order(cancel_order), &ctx, &mut state);
         let _cancel = receiver.try_recv().expect("Expected canceled event");
 
+        let trade_id = trade.id.clone();
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
         let _fill = receiver.try_recv().expect("Expected filled event");
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            &trade_id,
+        );
 
         // Channel should be empty: no re-emitted cancel for a fully-filled order
         assert!(
@@ -7226,6 +7546,8 @@ mod tests {
         };
         let mut state = WsDispatchState::default();
 
+        let trade_id = trade.id.clone();
+
         // The trade arrives first and buffers its fill
         dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
         assert!(
@@ -7253,13 +7575,18 @@ mod tests {
         dispatch_user_message(&UserWsMessage::Order(terminal_order), &ctx, &mut state);
 
         let mut emitted = Vec::new();
+        let mut confirmed_signals = Vec::new();
 
         while let Ok(event) = receiver.try_recv() {
             match event {
                 ExecutionEvent::Order(order_event) => emitted.push(order_event),
-                other => panic!("expected only order events, was {other:?}"),
+                data @ ExecutionEvent::Data(_) => confirmed_signals.push(data),
+                other => panic!("expected order or signal events, was {other:?}"),
             }
         }
+
+        assert_eq!(confirmed_signals.len(), 1);
+        assert_trade_confirmed_signal(confirmed_signals.pop().unwrap(), &trade_id);
 
         assert_eq!(emitted.len(), 3, "emitted sequence was {emitted:?}");
         match &emitted[0] {
@@ -7467,6 +7794,10 @@ mod tests {
             }
             other => panic!("(B) expected re-emitted cancel, was {other:?}"),
         }
+        assert_trade_confirmed_signal(
+            receiver.try_recv().expect("(B) trade confirmed signal"),
+            "trade-b",
+        );
 
         // (C) Cancel with size_matched=1.219511
         let msg_c = make_order("1.219511", "1775074738034", PolymarketEventType::Update);
@@ -7512,6 +7843,10 @@ mod tests {
             }
             other => panic!("(E) expected re-emitted cancel, was {other:?}"),
         }
+        assert_trade_confirmed_signal(
+            receiver.try_recv().expect("(E) trade confirmed signal"),
+            "trade-e",
+        );
 
         // No more events
         assert!(
@@ -7630,6 +7965,12 @@ mod tests {
             other => panic!("expected filled event, was {other:?}"),
         }
 
+        assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected trade confirmed signal"),
+            "trade-overfill",
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -7841,6 +8182,12 @@ mod tests {
                 "canceled IOC must be settled and removed from the tracker",
             );
         } else {
+            assert_trade_confirmed_signal(
+                receiver
+                    .try_recv()
+                    .expect("expected trade confirmed signal"),
+                "trade-one-shot-dust",
+            );
             assert!(
                 receiver.try_recv().is_err(),
                 "resting order must not receive a terminal event",
@@ -8076,6 +8423,391 @@ mod tests {
                 }
             }
             other => panic!("expected order event, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_trade_confirmed_signal_emits_once_across_duplicate_ws_and_rest_confirmations() {
+        let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
+        trade.status = PolymarketTradeStatus::Matched;
+        let instrument = instrument_for_trade(&trade);
+        let token_instruments = AtomicMap::new();
+        token_instruments.insert(trade.asset_id, instrument.clone());
+        let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
+        let fill_tracker = OrderFillTrackerMap::new();
+        fill_tracker.register(
+            venue_order_id,
+            Quantity::from("100.000000"),
+            OrderSide::Buy,
+            instrument.id(),
+            instrument.size_precision(),
+            instrument.price_precision(),
+        );
+        let pending_submits = PendingSubmitTracker::default();
+        let order_contexts = OrderContextRegistry::default();
+        register_context(
+            &order_contexts,
+            venue_order_id,
+            instrument.id(),
+            "O-CONFIRM-ONCE",
+        );
+        order_contexts.mark_accepted(venue_order_id);
+        let mut emitter = test_emitter();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
+        settlement.begin_session();
+        settlement.note_order_submitted(venue_order_id);
+
+        let ctx = WsDispatchContext {
+            signer_type: PolymarketSignerType::Owner,
+            token_instruments: &token_instruments,
+            fill_tracker: &fill_tracker,
+            settlement: &settlement,
+            pending_submits: &pending_submits,
+            order_contexts: &order_contexts,
+            emitter: &emitter,
+            account_id: AccountId::from("POLY-001"),
+            clock: nautilus_core::time::get_atomic_clock_realtime(),
+            user_address: trade.maker_address.as_str(),
+            user_api_key: trade.owner.as_str(),
+        };
+        let mut state = WsDispatchState::default();
+
+        // Provisional MATCHED emits OrderFilled and no confirmation signal
+        dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+
+        let ExecutionEvent::Order(OrderEventAny::Filled(fill)) =
+            receiver.try_recv().expect("expected matched fill")
+        else {
+            panic!("expected OrderFilled on MATCHED");
+        };
+        assert!(receiver.try_recv().is_err());
+        settlement.observe_fill_applied(&fill);
+
+        // First WS CONFIRMED emits polymarket_trade_confirmed once
+        let mut confirmed = trade.clone();
+        confirmed.status = PolymarketTradeStatus::Confirmed;
+        dispatch_user_message(&UserWsMessage::Trade(confirmed.clone()), &ctx, &mut state);
+
+        let payload = assert_trade_confirmed_signal(
+            receiver
+                .try_recv()
+                .expect("expected first confirmation signal"),
+            &trade.id,
+        );
+        assert_eq!(payload["account_id"], "POLY-001");
+        assert_eq!(payload["venue_trade_id"], trade.id);
+        assert_eq!(payload["settlement_source"], "stream");
+        let legs = payload["legs"].as_array().expect("legs array");
+        assert_eq!(legs.len(), 1);
+        assert_eq!(legs[0]["trade_id"], trade.id);
+        assert_eq!(legs[0]["client_order_id"], "O-CONFIRM-ONCE");
+        assert_eq!(legs[0]["venue_order_id"], venue_order_id.as_str());
+        assert_eq!(legs[0]["instrument_id"], instrument.id().to_string());
+        assert_eq!(legs[0]["order_side"], "BUY");
+        assert_eq!(legs[0]["liquidity_side"], "TAKER");
+        assert_eq!(legs[0]["last_qty"], "25.000000");
+        assert_eq!(legs[0]["last_px"], "0.5000");
+        assert!(receiver.try_recv().is_err());
+
+        // Duplicate WS CONFIRMED emits nothing
+        dispatch_user_message(&UserWsMessage::Trade(confirmed), &ctx, &mut state);
+        assert!(receiver.try_recv().is_err());
+
+        // Subsequent REST CONFIRMED emits nothing
+        let mut rest: PolymarketTradeReport = load("http_trade_report.json");
+        rest.id = trade.id;
+        rest.taker_order_id = trade.taker_order_id;
+        rest.status = PolymarketTradeStatus::Confirmed;
+        apply_rest_trade_evidence(&rest, &ctx, &mut state);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_trade_confirmed_signal_emits_after_buffered_fills_for_uncertain_submit_and_skips_hydrated_history()
+     {
+        use crate::execution::parse::make_composite_trade_id;
+
+        // 1. Uncertain Submit and SubmitClosed (early-return) paths emit OrderFilled before signal
+        for locally_closed in [false, true] {
+            let mut order: PolymarketOpenOrder = load("http_open_order.json");
+            let mut trade: PolymarketTradeReport = load("http_trade_report.json");
+            let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
+            let instrument = instrument_for_trade(&ws_trade);
+            let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
+            let client_order_id = ClientOrderId::from(if locally_closed {
+                "O-UNCERTAIN-CLOSED"
+            } else {
+                "O-UNCERTAIN-OPEN"
+            });
+
+            order.id = venue_order_id.to_string();
+            order.asset_id = trade.asset_id;
+            order.original_size = dec!(25);
+            order.size_matched = dec!(25);
+            order.status = PolymarketOrderStatus::Matched;
+            trade.status = PolymarketTradeStatus::Confirmed;
+
+            let token_instruments = AtomicMap::new();
+            token_instruments.insert(trade.asset_id, instrument.clone());
+            let fill_tracker = OrderFillTrackerMap::new();
+            let pending_submits = PendingSubmitTracker::default();
+            pending_submits.insert(venue_order_id, client_order_id);
+            let order_contexts = OrderContextRegistry::default();
+            register_context(
+                &order_contexts,
+                venue_order_id,
+                instrument.id(),
+                client_order_id.as_str(),
+            );
+
+            if locally_closed {
+                order_contexts.set_closed(client_order_id, true);
+            }
+
+            let mut emitter = test_emitter();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            emitter.set_sender(sender);
+            let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
+            settlement.begin_session();
+            settlement.note_order_uncertain(venue_order_id, instrument.id(), UnixNanos::from(1));
+
+            if locally_closed {
+                settlement.note_uncertain_submit_closed(&venue_order_id);
+            }
+
+            let ctx = WsDispatchContext {
+                signer_type: PolymarketSignerType::Owner,
+                token_instruments: &token_instruments,
+                fill_tracker: &fill_tracker,
+                settlement: &settlement,
+                pending_submits: &pending_submits,
+                order_contexts: &order_contexts,
+                emitter: &emitter,
+                account_id: AccountId::from("POLY-001"),
+                clock: nautilus_core::time::get_atomic_clock_realtime(),
+                user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+                user_api_key: "00000000-0000-0000-0000-000000000001",
+            };
+            let mut state = WsDispatchState::default();
+
+            let applied = apply_uncertain_order_evidence(
+                venue_order_id,
+                &order,
+                std::slice::from_ref(&trade),
+                &ctx,
+                &mut state,
+            );
+            assert!(applied);
+
+            let events: Vec<ExecutionEvent> =
+                std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+            let fill_idx = events
+                .iter()
+                .position(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+                .expect("expected OrderFilled event");
+            let signal_idx = events
+                .iter()
+                .position(|event| matches!(event, ExecutionEvent::Data(_)))
+                .expect("expected polymarket_trade_confirmed signal");
+            assert!(
+                fill_idx < signal_idx,
+                "OrderFilled must precede polymarket_trade_confirmed (locally_closed={locally_closed})"
+            );
+
+            let signal_event = events
+                .into_iter()
+                .nth(signal_idx)
+                .expect("signal at signal_idx");
+            let payload = assert_trade_confirmed_signal(signal_event, &trade.id);
+            assert_eq!(payload["settlement_source"], "rest");
+            assert_eq!(
+                payload["legs"][0]["client_order_id"],
+                client_order_id.as_str()
+            );
+        }
+
+        // 2. Out-of-order WS CONFIRMED before order registration waits until buffered fill drains
+        {
+            let mut order: PolymarketUserOrder = load("ws_user_order_placement.json");
+            let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
+            trade.status = PolymarketTradeStatus::Confirmed;
+            let instrument = instrument_for_trade(&trade);
+            let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
+            let client_order_id = ClientOrderId::from("O-OUT-OF-ORDER");
+            order.id = venue_order_id.to_string();
+            order.asset_id = trade.asset_id;
+
+            let token_instruments = AtomicMap::new();
+            token_instruments.insert(trade.asset_id, instrument.clone());
+            let fill_tracker = OrderFillTrackerMap::new();
+            let pending_submits = PendingSubmitTracker::default();
+            pending_submits.insert(venue_order_id, client_order_id);
+            let order_contexts = OrderContextRegistry::default();
+            register_context(
+                &order_contexts,
+                venue_order_id,
+                instrument.id(),
+                client_order_id.as_str(),
+            );
+            let mut emitter = test_emitter();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            emitter.set_sender(sender);
+            let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
+            settlement.begin_session();
+            settlement.note_order_submitted(venue_order_id);
+
+            let ctx = WsDispatchContext {
+                signer_type: PolymarketSignerType::Owner,
+                token_instruments: &token_instruments,
+                fill_tracker: &fill_tracker,
+                settlement: &settlement,
+                pending_submits: &pending_submits,
+                order_contexts: &order_contexts,
+                emitter: &emitter,
+                account_id: AccountId::from("POLY-001"),
+                clock: nautilus_core::time::get_atomic_clock_realtime(),
+                user_address: trade.maker_address.as_str(),
+                user_api_key: trade.owner.as_str(),
+            };
+            let mut state = WsDispatchState::default();
+
+            // Trade CONFIRMED arrives before order acceptance: buffered, zero events emitted
+            let trade_id = trade.id.clone();
+            dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
+            assert!(receiver.try_recv().is_err());
+
+            // Order update registers order, drains buffered fill, then emits confirmation signal
+            dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
+            let events: Vec<ExecutionEvent> =
+                std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+            let fill_idx = events
+                .iter()
+                .position(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+                .expect("expected drained OrderFilled");
+            let signal_idx = events
+                .iter()
+                .position(|event| matches!(event, ExecutionEvent::Data(_)))
+                .expect("expected trade confirmed signal after drain");
+            assert!(fill_idx < signal_idx);
+            let signal_event = events
+                .into_iter()
+                .nth(signal_idx)
+                .expect("signal at signal_idx");
+            let payload = assert_trade_confirmed_signal(signal_event, &trade_id);
+            assert_eq!(payload["settlement_source"], "stream");
+        }
+
+        // 3. Hydrated historical fills (both bound taker and unbound maker) emit zero signals
+        {
+            let mut taker_trade: PolymarketUserTrade = load("ws_user_trade.json");
+            taker_trade.status = PolymarketTradeStatus::Confirmed;
+            let mut maker_trade: PolymarketUserTrade = load("ws_user_trade.json");
+            maker_trade.id = "trade-hydrated-maker".to_string();
+            maker_trade.status = PolymarketTradeStatus::Confirmed;
+            maker_trade.trader_side = PolymarketLiquiditySide::Maker;
+            let maker_order_id = VenueOrderId::from(maker_trade.maker_orders[0].order_id.as_str());
+            let maker_trade_id = make_composite_trade_id(&maker_trade.id, maker_order_id.as_str());
+
+            let instrument = instrument_for_trade(&taker_trade);
+            let token_instruments = AtomicMap::new();
+            token_instruments.insert(taker_trade.asset_id, instrument.clone());
+            let fill_tracker = OrderFillTrackerMap::new();
+            let pending_submits = PendingSubmitTracker::default();
+            let order_contexts = OrderContextRegistry::default();
+            let mut emitter = test_emitter();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            emitter.set_sender(sender);
+            let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
+            settlement.mark_hydrating();
+
+            // Hydrate a bound taker fill (carries venue_trade_id in trade_id)
+            let hydrated_taker = OrderFilled::new(
+                TraderId::from("TESTER-001"),
+                StrategyId::from("S-001"),
+                instrument.id(),
+                ClientOrderId::from("O-HIST-TAKER"),
+                VenueOrderId::from(taker_trade.taker_order_id.as_str()),
+                AccountId::from("POLY-001"),
+                TradeId::from(taker_trade.id.as_str()),
+                OrderSide::Buy,
+                OrderType::Limit,
+                Quantity::from("25.000000"),
+                Price::from("0.5000"),
+                Currency::pUSD(),
+                LiquiditySide::Taker,
+                UUID4::new(),
+                UnixNanos::from(1_000_u64),
+                UnixNanos::from(1_000_u64),
+                false,
+                None,
+                Some(Money::zero(Currency::pUSD())),
+                None,
+            );
+            settlement.hydrate_fill(&hydrated_taker);
+
+            // Hydrate an unbound maker fill (no info["id"], composite trade_id only)
+            let hydrated_maker = OrderFilled::new(
+                TraderId::from("TESTER-001"),
+                StrategyId::from("S-001"),
+                instrument.id(),
+                ClientOrderId::from("O-HIST-MAKER"),
+                maker_order_id,
+                AccountId::from("POLY-001"),
+                maker_trade_id,
+                OrderSide::Sell,
+                OrderType::Limit,
+                Quantity::from("25.000000"),
+                Price::from("0.5000"),
+                Currency::pUSD(),
+                LiquiditySide::Maker,
+                UUID4::new(),
+                UnixNanos::from(1_000_u64),
+                UnixNanos::from(1_000_u64),
+                false,
+                None,
+                Some(Money::zero(Currency::pUSD())),
+                None,
+            );
+            settlement.hydrate_fill(&hydrated_maker);
+
+            settlement.begin_session();
+            settlement.mark_live();
+
+            let taker_ctx = WsDispatchContext {
+                signer_type: PolymarketSignerType::Owner,
+                token_instruments: &token_instruments,
+                fill_tracker: &fill_tracker,
+                settlement: &settlement,
+                pending_submits: &pending_submits,
+                order_contexts: &order_contexts,
+                emitter: &emitter,
+                account_id: AccountId::from("POLY-001"),
+                clock: nautilus_core::time::get_atomic_clock_realtime(),
+                user_address: taker_trade.maker_address.as_str(),
+                user_api_key: taker_trade.owner.as_str(),
+            };
+            let mut state = WsDispatchState::default();
+
+            dispatch_user_message(
+                &UserWsMessage::Trade(taker_trade.clone()),
+                &taker_ctx,
+                &mut state,
+            );
+            assert!(receiver.try_recv().is_err());
+
+            let maker_ctx = WsDispatchContext {
+                user_address: maker_trade.maker_orders[0].maker_address.as_str(),
+                user_api_key: maker_trade.maker_orders[0].owner.as_str(),
+                ..taker_ctx
+            };
+            dispatch_user_message(
+                &UserWsMessage::Trade(maker_trade.clone()),
+                &maker_ctx,
+                &mut state,
+            );
+            assert!(receiver.try_recv().is_err());
         }
     }
 }

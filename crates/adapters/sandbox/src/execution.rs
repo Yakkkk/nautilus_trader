@@ -813,6 +813,10 @@ impl ExecutionClient for SandboxExecutionClient {
         true
     }
 
+    fn external_fills_may_open_positions(&self) -> bool {
+        self.config.external_fills_may_open_positions
+    }
+
     fn on_instrument(&mut self, instrument: InstrumentAny) {
         Self::apply_instrument(&self.inner, instrument);
     }

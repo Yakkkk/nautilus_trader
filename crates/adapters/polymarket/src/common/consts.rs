@@ -89,3 +89,8 @@ pub const GAMMA_CONDITION_IDS_BATCH_SIZE: usize = 100;
 
 pub const INVALID_API_KEY: &str = "Unauthorized/Invalid api key";
 pub const CANCEL_ALREADY_DONE: &str = "already canceled or matched";
+
+/// Signal name emitted when a CLOB trade reaches confirmed on-chain settlement.
+pub const TRADE_CONFIRMED_SIGNAL_NAME: &str = "polymarket_trade_confirmed";
+
+pub use crate::execution::FAILED_SIGNAL_NAME;
