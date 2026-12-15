@@ -714,6 +714,8 @@ pub struct PolymarketExecutionClientConfig {
     /// Enables authenticated order-safety heartbeats.
     #[builder(default)]
     pub heartbeat_enabled: bool,
+    /// Optional interval (seconds) for GET /version HTTP/2 pool keep-alive and Date clock-skew check.
+    pub http_keepalive_interval_secs: Option<u64>,
     /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
@@ -741,6 +743,7 @@ nautilus_core::impl_pyo3_config_getters!(PolymarketExecutionClientConfig {
     retry_delay_initial_ms: u64,
     retry_delay_max_ms: u64,
     heartbeat_enabled: bool,
+    http_keepalive_interval_secs: Option<u64>,
     transport_backend: TransportBackend,
     instrument_config: Option<PolymarketInstrumentProviderConfig>,
 });
@@ -1088,9 +1091,38 @@ log_warnings = false
         assert_eq!(config.http_timeout_secs, expected.http_timeout_secs);
         assert_eq!(config.max_retries, expected.max_retries);
         assert!(!config.heartbeat_enabled);
+        assert_eq!(config.http_keepalive_interval_secs, None);
         assert_eq!(config.transport_backend, expected.transport_backend);
         assert!(config.instrument_config.is_none());
         assert!(config.reconciliation_load_ids().is_none());
+    }
+
+    #[rstest]
+    fn test_exec_config_http_keepalive_interval_defaults_and_overrides() {
+        let from_json: PolymarketExecutionClientConfig = serde_json::from_str("{}").unwrap();
+        let from_toml: PolymarketExecutionClientConfig = toml::from_str("").unwrap();
+
+        for config in [
+            PolymarketExecutionClientConfig::default(),
+            PolymarketExecutionClientConfig::builder().build(),
+            from_json,
+            from_toml,
+        ] {
+            assert_eq!(config.http_keepalive_interval_secs, None);
+        }
+
+        let built = PolymarketExecutionClientConfig::builder()
+            .http_keepalive_interval_secs(25)
+            .build();
+        assert_eq!(built.http_keepalive_interval_secs, Some(25));
+
+        let parsed: PolymarketExecutionClientConfig =
+            toml::from_str("http_keepalive_interval_secs = 25").unwrap();
+        assert_eq!(parsed.http_keepalive_interval_secs, Some(25));
+
+        let disabled: PolymarketExecutionClientConfig =
+            toml::from_str("http_keepalive_interval_secs = 0").unwrap();
+        assert_eq!(disabled.http_keepalive_interval_secs, Some(0));
     }
 
     #[rstest]

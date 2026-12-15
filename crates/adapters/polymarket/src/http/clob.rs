@@ -15,7 +15,12 @@
 
 //! Provides the HTTP client for the Polymarket CLOB REST API.
 
-use std::{collections::HashMap, result::Result as StdResult, str::from_utf8, sync::Arc};
+use std::{
+    collections::HashMap,
+    result::Result as StdResult,
+    str::from_utf8,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use nautilus_core::{
     UnixNanos,
@@ -73,6 +78,10 @@ const PATH_CANCEL_MARKET_ORDERS: &str = "/cancel-market-orders";
 const PATH_HEARTBEATS: &str = "/v1/heartbeats";
 
 const CLOB_CANCEL_BATCH_LIMIT: usize = 1_000;
+
+/// Global entry-pause flag set when local wall clock drifts from Polymarket HTTP Date header
+/// or before the first valid keepalive probe completes (when keepalive is enabled).
+pub static POLYMARKET_CLOCK_SKEW_PAUSED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,11 +174,13 @@ impl PolymarketClobHttpClient {
         proxy_url: Option<ProxyUrl>,
     ) -> StdResult<Self, HttpClientError> {
         let rate_limiter = PolymarketRateLimiter::for_signer(&address);
+        let mut header_keys = RateLimitHeaders::names();
+        header_keys.push("date".to_string());
         Ok(Self {
             client: HttpClient::builder()
                 .redirect_policy(HttpRedirectPolicy::Reject)
                 .headers(Self::default_headers())
-                .header_keys(RateLimitHeaders::names())
+                .header_keys(header_keys)
                 .timeout_secs(timeout_secs)
                 .maybe_proxy_url(proxy_url.map(|url| url.expose().to_string()))
                 .build()?,
@@ -405,6 +416,29 @@ impl PolymarketClobHttpClient {
     /// Returns the CLOB service version reported by the venue.
     pub async fn get_version(&self) -> Result<ClobVersionResponse> {
         self.send_get::<(), _>(PATH_VERSION, None, false).await
+    }
+
+    /// Sends an unauthenticated `GET /version` probe to keep the HTTP/2 connection pool warm
+    /// and parses the response `Date` header into Unix epoch nanoseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the HTTP request fails, returns a non-success status, or the
+    /// response body cannot be decoded as [`ClobVersionResponse`].
+    pub async fn probe_keepalive_date_ns(&self) -> Result<Option<i64>> {
+        let url = self.url(PATH_VERSION);
+        let response = self
+            .client
+            .request_with_params::<()>(Method::GET, url, None, None, None, None, None)
+            .await
+            .map_err(Error::from_http_client)?;
+        let _ver: ClobVersionResponse = decode_response(&response)?;
+        let date_ns = response
+            .headers
+            .get("date")
+            .and_then(|raw| jiff::fmt::rfc2822::parse(raw).ok())
+            .and_then(|zdt| i64::try_from(zdt.timestamp().as_nanosecond()).ok());
+        Ok(date_ns)
     }
 
     pub(crate) async fn get_market(&self, condition_id: &str) -> Result<ClobMarketResponse> {
@@ -991,5 +1025,134 @@ mod tests {
         #[case] expected: usize,
     ) {
         assert_eq!(cancel_batch_limit(burst), expected);
+    }
+
+    fn test_clob_client(base_url: String) -> PolymarketClobHttpClient {
+        let credential =
+            Credential::new("test-key".into(), "dGVzdA==".into(), "test-pass".into()).unwrap();
+        PolymarketClobHttpClient::new(
+            credential,
+            "0x1be31a94361a391bbafb2a4ccd704f57dc04d4bb".to_string(),
+            Some(base_url),
+            5,
+        )
+        .unwrap()
+    }
+
+    async fn spawn_version_server(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_probe_keepalive_date_ns_parses_rfc2822_date() {
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let date_header = "Tue, 15 Dec 2026 12:34:56 GMT";
+        let expected_ns = i64::try_from(
+            jiff::fmt::rfc2822::parse(date_header)
+                .unwrap()
+                .timestamp()
+                .as_nanosecond(),
+        )
+        .unwrap();
+
+        let router = Router::new().route(
+            PATH_VERSION,
+            get(move || async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(DATE, HeaderValue::from_static(date_header));
+                (StatusCode::OK, headers, r#"{"version":2}"#)
+            }),
+        );
+        let (base_url, server) = spawn_version_server(router).await;
+        let client = test_clob_client(base_url);
+
+        let result = client.probe_keepalive_date_ns().await.unwrap();
+        assert_eq!(result, Some(expected_ns));
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_probe_keepalive_date_ns_returns_none_when_date_malformed() {
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let router = Router::new().route(
+            PATH_VERSION,
+            get(|| async {
+                let mut headers = HeaderMap::new();
+                headers.insert(DATE, HeaderValue::from_static("not-a-valid-date"));
+                (StatusCode::OK, headers, r#"{"version":2}"#)
+            }),
+        );
+        let (base_url, server) = spawn_version_server(router).await;
+        let client = test_clob_client(base_url);
+
+        let result = client.probe_keepalive_date_ns().await.unwrap();
+        assert_eq!(result, None);
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_probe_keepalive_date_ns_returns_none_when_date_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"version":2}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = test_clob_client(format!("http://{addr}"));
+        let result = client.probe_keepalive_date_ns().await.unwrap();
+        assert_eq!(result, None);
+        server.await.unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_probe_keepalive_date_ns_errors_on_http_failure_and_invalid_body() {
+        use axum::{Router, http::StatusCode, routing::get};
+
+        let err_router = Router::new().route(
+            PATH_VERSION,
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "server error") }),
+        );
+        let (err_url, err_server) = spawn_version_server(err_router).await;
+        let err_client = test_clob_client(err_url);
+        assert!(err_client.probe_keepalive_date_ns().await.is_err());
+        err_server.abort();
+
+        let bad_body_router = Router::new().route(
+            PATH_VERSION,
+            get(|| async { (StatusCode::OK, "not-json") }),
+        );
+        let (bad_url, bad_server) = spawn_version_server(bad_body_router).await;
+        let bad_client = test_clob_client(bad_url);
+        assert!(bad_client.probe_keepalive_date_ns().await.is_err());
+        bad_server.abort();
     }
 }

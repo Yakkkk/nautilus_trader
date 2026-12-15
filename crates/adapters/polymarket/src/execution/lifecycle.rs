@@ -60,7 +60,7 @@ use crate::{
         settlement::{SettlementRegistry, UncertainOrder, UncertainOrderKind},
     },
     http::{
-        clob::{HeartbeatResponse, PolymarketClobHttpClient},
+        clob::{HeartbeatResponse, POLYMARKET_CLOCK_SKEW_PAUSED, PolymarketClobHttpClient},
         error::Error as HttpError,
         gamma::PolymarketGammaHttpClient,
         models::PolymarketTradeReport,
@@ -84,6 +84,13 @@ const HEARTBEAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const HEARTBEAT_SAFETY_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_HEALTH_MARGIN: Duration = Duration::from_secs(1);
 const HEARTBEAT_REQUEST_FAILURE_LIMIT: u32 = 2;
+const HTTP_KEEPALIVE_MAX_INTERVAL_SECS: u64 = 86_400;
+const HTTP_KEEPALIVE_MAX_RTT: Duration = Duration::from_millis(500);
+const CLOCK_SKEW_PAUSE_MS: u64 = 3_500;
+const CLOCK_SKEW_RESUME_MS: u64 = 2_000;
+const CLOCK_SKEW_FAILURE_STREAK_LIMIT: u32 = 3;
+const CLOCK_SKEW_MAX_STALE_AGE: Duration = Duration::from_secs(90);
+const HTTP_DATE_CENTER_COMPENSATION_NS: i64 = 500_000_000;
 const TASK_SESSION_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const TASK_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -147,6 +154,27 @@ impl PolymarketExecutionClient {
             self.http_client.clone(),
             cancellation,
             Arc::clone(&self.heartbeat_healthy),
+        ))?;
+        Ok(())
+    }
+
+    fn start_http_keepalive_task(&self) -> anyhow::Result<()> {
+        let Some(interval_secs) = self.config.http_keepalive_interval_secs.filter(|&s| s > 0)
+        else {
+            return Ok(());
+        };
+
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+        let http = self.http_client.clone();
+        let clock = self.clock;
+        let cancel = self.session_tasks.cancellation_token();
+
+        self.session_tasks.spawn(run_http_keepalive(
+            http,
+            clock,
+            interval_secs,
+            cancel,
+            &POLYMARKET_CLOCK_SKEW_PAUSED,
         ))?;
         Ok(())
     }
@@ -1132,6 +1160,7 @@ impl PolymarketExecutionClient {
             self.refresh_account_state().await?;
             self.await_account_registered(30.0).await?;
             self.start_heartbeat_task()?;
+            self.start_http_keepalive_task()?;
             Ok::<(), anyhow::Error>(())
         };
 
@@ -1235,6 +1264,183 @@ impl PolymarketExecutionClient {
         let _ = tokio::time::timeout_at(join_deadline, self.ws_client.disconnect()).await;
         self.finish_interrupted_modifies();
         self.core.set_disconnected();
+    }
+}
+
+fn clamp_keepalive_interval(interval_secs: u64) -> Duration {
+    if interval_secs > HTTP_KEEPALIVE_MAX_INTERVAL_SECS {
+        log::warn!(
+            "http_keepalive_interval_secs={interval_secs} exceeds {HTTP_KEEPALIVE_MAX_INTERVAL_SECS}s cap; clamping"
+        );
+    }
+    Duration::from_secs(interval_secs.min(HTTP_KEEPALIVE_MAX_INTERVAL_SECS))
+}
+
+fn active_stale_deadline(
+    last_valid_probe_at: Option<tokio::time::Instant>,
+    max_stale_age: Duration,
+    paused: &AtomicBool,
+) -> Option<tokio::time::Instant> {
+    if paused.load(Ordering::Acquire) {
+        return None;
+    }
+    let last = last_valid_probe_at?;
+    Some(last.checked_add(max_stale_age).unwrap_or(last))
+}
+
+/// Applies a single keepalive clock-skew probe outcome and returns `true` when the probe
+/// produced a valid fresh `Date` reading within [`HTTP_KEEPALIVE_MAX_RTT`].
+fn apply_clock_skew_probe_outcome(
+    probe_res: &crate::http::error::Result<Option<i64>>,
+    local_now_ns: u64,
+    rtt: Duration,
+    consecutive_failures: &mut u32,
+    paused: &AtomicBool,
+) -> bool {
+    let Ok(local_now_ns) = i64::try_from(local_now_ns) else {
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        paused.store(true, Ordering::Release);
+        log::error!("Local wall clock timestamp exceeds i64::MAX: pausing new entries");
+        return false;
+    };
+
+    let half_rtt_ns = i64::try_from(rtt.as_nanos()).unwrap_or(i64::MAX) / 2;
+    let local_mid_ns = local_now_ns.saturating_sub(half_rtt_ns);
+
+    match probe_res {
+        Ok(Some(server_floor_ns)) if rtt < HTTP_KEEPALIVE_MAX_RTT => {
+            *consecutive_failures = 0;
+            // HTTP Date is truncated to whole seconds; add +0.5s center compensation.
+            let server_mid_ns = server_floor_ns.saturating_add(HTTP_DATE_CENTER_COMPENSATION_NS);
+            let skew_ms = local_mid_ns.saturating_sub(server_mid_ns).unsigned_abs() / 1_000_000;
+            let was_paused = paused.load(Ordering::Acquire);
+            if skew_ms >= CLOCK_SKEW_PAUSE_MS {
+                paused.store(true, Ordering::Release);
+                log::error!("Clock skew {skew_ms}ms >= 3500ms: pausing new entries");
+            } else if skew_ms < CLOCK_SKEW_RESUME_MS {
+                if was_paused {
+                    log::info!(
+                        "Clock probe healthy (skew={skew_ms}ms, rtt={rtt:?}): entries enabled"
+                    );
+                }
+                paused.store(false, Ordering::Release);
+            }
+            true
+        }
+        Ok(_) => {
+            *consecutive_failures = consecutive_failures.saturating_add(1);
+            if *consecutive_failures >= CLOCK_SKEW_FAILURE_STREAK_LIMIT {
+                paused.store(true, Ordering::Release);
+                log::warn!("Keepalive Date missing or high RTT ({rtt:?}) x3: pausing entries");
+            }
+            false
+        }
+        Err(e) => {
+            *consecutive_failures = consecutive_failures.saturating_add(1);
+            if *consecutive_failures >= CLOCK_SKEW_FAILURE_STREAK_LIMIT {
+                paused.store(true, Ordering::Release);
+            }
+            log::warn!("HTTP/2 keepalive probe failed (streak={consecutive_failures}): {e}");
+            false
+        }
+    }
+}
+
+async fn run_http_keepalive(
+    http: PolymarketClobHttpClient,
+    clock: &'static AtomicTime,
+    interval_secs: u64,
+    cancel: CancellationToken,
+    paused: &'static AtomicBool,
+) {
+    run_http_keepalive_with_limits(
+        http,
+        clock,
+        clamp_keepalive_interval(interval_secs),
+        CLOCK_SKEW_MAX_STALE_AGE,
+        cancel,
+        paused,
+    )
+    .await;
+}
+
+async fn run_http_keepalive_with_limits(
+    http: PolymarketClobHttpClient,
+    clock: &'static AtomicTime,
+    interval: Duration,
+    max_stale_age: Duration,
+    cancel: CancellationToken,
+    paused: &'static AtomicBool,
+) {
+    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut consecutive_failures: u32 = 0;
+    let mut last_valid_probe_at: Option<tokio::time::Instant> = None;
+
+    loop {
+        loop {
+            let stale_deadline = active_stale_deadline(last_valid_probe_at, max_stale_age, paused);
+            let stale_sleep = async {
+                match stale_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                _ = ticker.tick() => break,
+                () = stale_sleep => {
+                    paused.store(true, Ordering::Release);
+                    log::warn!(
+                        "No valid HTTP/2 keepalive clock probe for {max_stale_age:?}: pausing entries"
+                    );
+                }
+            }
+        }
+
+        let t0_mono = Instant::now();
+        let probe_fut = http.probe_keepalive_date_ns();
+        tokio::pin!(probe_fut);
+
+        let probe_res = loop {
+            let stale_deadline = active_stale_deadline(last_valid_probe_at, max_stale_age, paused);
+            let stale_sleep = async {
+                match stale_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                res = &mut probe_fut => break res,
+                () = stale_sleep => {
+                    paused.store(true, Ordering::Release);
+                    log::warn!(
+                        "In-flight HTTP/2 keepalive clock probe exceeded {max_stale_age:?} since last valid probe: pausing entries"
+                    );
+                }
+            }
+        };
+        let rtt = t0_mono.elapsed();
+        let local_now_ns = clock.get_time_ns().as_u64();
+
+        let probe_valid = apply_clock_skew_probe_outcome(
+            &probe_res,
+            local_now_ns,
+            rtt,
+            &mut consecutive_failures,
+            paused,
+        );
+        if probe_valid {
+            last_valid_probe_at = Some(tokio::time::Instant::now());
+        } else if !paused.load(Ordering::Acquire)
+            && last_valid_probe_at.is_some_and(|last| last.elapsed() >= max_stale_age)
+        {
+            paused.store(true, Ordering::Release);
+            log::warn!(
+                "No valid HTTP/2 keepalive clock probe for {max_stale_age:?}: pausing entries"
+            );
+        }
     }
 }
 
@@ -4834,5 +5040,661 @@ mod tests {
         assert_eq!(canceled.client_order_id, abandoned_client_order_id);
         assert_eq!(canceled.venue_order_id, Some(abandoned_venue_order_id));
         assert_eq!(canceled.ts_event, UnixNanos::from(123));
+    }
+
+    static CLOCK_SKEW_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    struct ClockSkewPauseResetGuard;
+
+    impl Drop for ClockSkewPauseResetGuard {
+        fn drop(&mut self) {
+            POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
+        }
+    }
+
+    fn test_client_with_keepalive(
+        base_url_http: &str,
+        http_keepalive_interval_secs: Option<u64>,
+    ) -> PolymarketExecutionClient {
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            ClientId::from("POLYMARKET"),
+            *crate::common::consts::POLYMARKET_VENUE,
+            OmsType::Netting,
+            AccountId::from("POLYMARKET-001"),
+            AccountType::Cash,
+            None,
+            cache,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_exec_event_sender(tx);
+        PolymarketExecutionClient::new(
+            core,
+            crate::config::PolymarketExecutionClientConfig {
+                private_key: Some(TEST_PRIVATE_KEY.into()),
+                api_key: Some("test_api_key".into()),
+                api_secret: Some(TEST_API_SECRET_B64.into()),
+                passphrase: Some("test_pass".into()),
+                funder: None,
+                base_url_http: Some(base_url_http.to_string()),
+                base_url_ws: Some("ws://127.0.0.1:3000/ws".to_string()),
+                base_url_data_api: Some(base_url_http.to_string()),
+                http_keepalive_interval_secs,
+                ..crate::config::PolymarketExecutionClientConfig::default()
+            },
+        )
+        .expect("test client should construct")
+    }
+
+    fn format_http_date(timestamp: jiff::Timestamp) -> String {
+        let mut formatted = String::new();
+        jiff::fmt::rfc2822::DateTimePrinter::new()
+            .print_timestamp_rfc9110(&timestamp, &mut formatted)
+            .expect("RFC 9110 date formatting should succeed");
+        formatted
+    }
+
+    #[rstest]
+    fn clock_skew_probe_hysteresis_and_center_compensation() {
+        let paused = AtomicBool::new(true);
+        let mut streak = 2_u32;
+        let server_floor_ns = 1_765_800_000_000_000_000_i64;
+        // Center-compensated server timestamp is server_floor_ns + 500ms.
+        let server_mid_ns = server_floor_ns + HTTP_DATE_CENTER_COMPENSATION_NS;
+        let rtt = Duration::from_millis(100);
+        let half_rtt_ns = 50_000_000_i64;
+
+        // Hysteresis lower boundary (2000ms skew) preserves paused=true and resets failure streak.
+        let local_now_2000 = u64::try_from(server_mid_ns + half_rtt_ns + 2_000_000_000).unwrap();
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_2000,
+            rtt,
+            &mut streak,
+            &paused,
+        ));
+        assert!(paused.load(Ordering::Acquire));
+        assert_eq!(streak, 0);
+
+        // Below 2000ms (1999ms skew) unpauses.
+        let local_now_1999 = u64::try_from(server_mid_ns + half_rtt_ns + 1_999_000_000).unwrap();
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_1999,
+            rtt,
+            &mut streak,
+            &paused,
+        ));
+        assert!(!paused.load(Ordering::Acquire));
+        assert_eq!(streak, 0);
+
+        // Hysteresis upper interior (3499ms skew) preserves paused=false.
+        let local_now_3499 = u64::try_from(server_mid_ns + half_rtt_ns + 3_499_000_000).unwrap();
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_3499,
+            rtt,
+            &mut streak,
+            &paused,
+        ));
+        assert!(!paused.load(Ordering::Acquire));
+
+        // At 3500ms positive skew, pauses.
+        let local_now_3500 = u64::try_from(server_mid_ns + half_rtt_ns + 3_500_000_000).unwrap();
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_3500,
+            rtt,
+            &mut streak,
+            &paused,
+        ));
+        assert!(paused.load(Ordering::Acquire));
+
+        // Reset to unpaused, then check negative skew >= 3500ms also pauses.
+        let local_now_zero = u64::try_from(server_mid_ns + half_rtt_ns).unwrap();
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_zero,
+            rtt,
+            &mut streak,
+            &paused,
+        ));
+        assert!(!paused.load(Ordering::Acquire));
+
+        let local_now_neg_3500 =
+            u64::try_from(server_mid_ns + half_rtt_ns - 3_500_000_000).unwrap();
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_neg_3500,
+            rtt,
+            &mut streak,
+            &paused,
+        ));
+        assert!(paused.load(Ordering::Acquire));
+    }
+
+    #[rstest]
+    fn clock_skew_probe_failure_streak_pauses_on_third_and_resets_on_valid_probe() {
+        let paused = AtomicBool::new(false);
+        let mut streak = 0_u32;
+        let server_floor_ns = 1_765_800_000_000_000_000_i64;
+        let local_now_ns =
+            u64::try_from(server_floor_ns + HTTP_DATE_CENTER_COMPENSATION_NS).unwrap();
+
+        // 1st failure: missing Date header.
+        assert!(!apply_clock_skew_probe_outcome(
+            &Ok(None),
+            local_now_ns,
+            Duration::from_millis(20),
+            &mut streak,
+            &paused,
+        ));
+        assert_eq!(streak, 1);
+        assert!(!paused.load(Ordering::Acquire));
+
+        // 2nd failure: RTT == 500ms (must be strictly < 500ms).
+        assert!(!apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_ns,
+            Duration::from_millis(500),
+            &mut streak,
+            &paused,
+        ));
+        assert_eq!(streak, 2);
+        assert!(!paused.load(Ordering::Acquire));
+
+        // Valid probe resets streak back to 0.
+        assert!(apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_ns,
+            Duration::from_millis(499),
+            &mut streak,
+            &paused,
+        ));
+        assert_eq!(streak, 0);
+        assert!(!paused.load(Ordering::Acquire));
+
+        // Three consecutive failures across error, missing Date, and high RTT pause entries.
+        assert!(!apply_clock_skew_probe_outcome(
+            &Err(HttpError::Timeout),
+            local_now_ns,
+            Duration::from_millis(20),
+            &mut streak,
+            &paused,
+        ));
+        assert_eq!(streak, 1);
+        assert!(!paused.load(Ordering::Acquire));
+
+        assert!(!apply_clock_skew_probe_outcome(
+            &Ok(None),
+            local_now_ns,
+            Duration::from_millis(20),
+            &mut streak,
+            &paused,
+        ));
+        assert_eq!(streak, 2);
+        assert!(!paused.load(Ordering::Acquire));
+
+        assert!(!apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            local_now_ns,
+            Duration::from_millis(600),
+            &mut streak,
+            &paused,
+        ));
+        assert_eq!(streak, 3);
+        assert!(paused.load(Ordering::Acquire));
+    }
+
+    #[rstest]
+    fn clock_skew_probe_defensive_timestamp_overflow_and_interval_cap() {
+        let paused = AtomicBool::new(false);
+        let mut streak = 0_u32;
+        let server_floor_ns = 1_765_800_000_000_000_000_i64;
+
+        // Timestamp > i64::MAX must fail closed without panicking.
+        assert!(!apply_clock_skew_probe_outcome(
+            &Ok(Some(server_floor_ns)),
+            u64::MAX,
+            Duration::from_millis(10),
+            &mut streak,
+            &paused,
+        ));
+        assert!(paused.load(Ordering::Acquire));
+        assert_eq!(streak, 1);
+
+        assert_eq!(
+            clamp_keepalive_interval(u64::MAX),
+            Duration::from_secs(HTTP_KEEPALIVE_MAX_INTERVAL_SECS)
+        );
+        assert_eq!(clamp_keepalive_interval(25), Duration::from_secs(25));
+    }
+
+    #[rstest]
+    #[case::none(None)]
+    #[case::zero(Some(0))]
+    #[tokio::test]
+    async fn http_keepalive_disabled_for_none_and_zero_has_no_effect(
+        #[case] interval_secs: Option<u64>,
+    ) {
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
+
+        let client = test_client_with_keepalive("http://127.0.0.1:3000", interval_secs);
+        client.start_http_keepalive_task().unwrap();
+
+        assert_eq!(client.session_tasks.len(), 0);
+        assert!(!POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_pauses_until_first_healthy_probe_and_shuts_down_cleanly() {
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
+
+        let gate_first = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = Router::new().route(
+            "/version",
+            get({
+                let gate_first = Arc::clone(&gate_first);
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                move || {
+                    let gate_first = Arc::clone(&gate_first);
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    async move {
+                        if gate_first.swap(false, Ordering::AcqRel) {
+                            started.notify_one();
+                            release.notified().await;
+                        }
+                        let mut headers = HeaderMap::new();
+                        let date = format_http_date(jiff::Timestamp::now());
+                        headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
+                        (StatusCode::OK, headers, r#"{"version":2}"#)
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = test_client_with_keepalive(&format!("http://{addr}"), Some(1));
+        client.start_http_keepalive_task().unwrap();
+
+        // Must immediately pause before the first probe finishes.
+        assert!(POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire));
+        assert_eq!(client.session_tasks.len(), 1);
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("first keepalive probe should reach server");
+        assert!(POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire));
+
+        release.notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "healthy keepalive probe should clear POLYMARKET_CLOCK_SKEW_PAUSED"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        client.await_session_tasks().await.unwrap();
+        assert_eq!(client.session_tasks.len(), 0);
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_stays_paused_on_skewed_date() {
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
+
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let skewed_router = Router::new().route(
+            "/version",
+            get({
+                let completed = Arc::clone(&completed);
+                move || {
+                    let completed = Arc::clone(&completed);
+                    async move {
+                        let skewed = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            DATE,
+                            HeaderValue::from_str(&format_http_date(skewed)).unwrap(),
+                        );
+                        completed.notify_one();
+                        (StatusCode::OK, headers, r#"{"version":2}"#)
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, skewed_router).await;
+        });
+
+        let client = test_client_with_keepalive(&format!("http://{addr}"), Some(60));
+        client.start_http_keepalive_task().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), completed.notified())
+            .await
+            .expect("skewed probe should execute");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire));
+        client.await_session_tasks().await.unwrap();
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_round_trips_healthy_skewed_and_back_to_healthy() {
+        use std::sync::atomic::AtomicI64;
+
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+
+        let skew_offset_secs = Arc::new(AtomicI64::new(0));
+        let router = Router::new().route(
+            "/version",
+            get({
+                let skew_offset_secs = Arc::clone(&skew_offset_secs);
+                move || {
+                    let skew_offset_secs = Arc::clone(&skew_offset_secs);
+                    async move {
+                        let offset = skew_offset_secs.load(Ordering::Acquire);
+                        let ts = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(offset);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(DATE, HeaderValue::from_str(&format_http_date(ts)).unwrap());
+                        (StatusCode::OK, headers, r#"{"version":2}"#)
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = test_client_with_keepalive(&format!("http://{addr}"), Some(1));
+        let cancel = client.session_tasks.cancellation_token();
+        client
+            .session_tasks
+            .spawn(run_http_keepalive_with_limits(
+                client.http_client.clone(),
+                client.clock,
+                Duration::from_millis(40),
+                CLOCK_SKEW_MAX_STALE_AGE,
+                cancel,
+                &POLYMARKET_CLOCK_SKEW_PAUSED,
+            ))
+            .unwrap();
+
+        // Phase 1: healthy Date unpauses.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "healthy probe should unpause");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Phase 2: skewed Date (-10s >= 3.5s) pauses.
+        skew_offset_secs.store(-10, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "skewed probe should pause");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Phase 3: returning to healthy Date (< 2.0s) unpauses again.
+        skew_offset_secs.store(0, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "subsequent healthy probe should unpause"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        client.await_session_tasks().await.unwrap();
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_pauses_at_stale_deadline_when_in_flight_probe_hangs() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        let router = Router::new().route(
+            "/version",
+            get({
+                let request_count = Arc::clone(&request_count);
+                let second_started = Arc::clone(&second_started);
+                move || {
+                    let request_count = Arc::clone(&request_count);
+                    let second_started = Arc::clone(&second_started);
+                    async move {
+                        let req_idx = request_count.fetch_add(1, Ordering::AcqRel);
+                        if req_idx == 0 {
+                            let mut headers = HeaderMap::new();
+                            let date = format_http_date(jiff::Timestamp::now());
+                            headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
+                            (StatusCode::OK, headers, r#"{"version":2}"#)
+                        } else {
+                            second_started.notify_one();
+                            std::future::pending::<(StatusCode, HeaderMap, &'static str)>().await
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut client = test_client_with_keepalive(&format!("http://{addr}"), Some(1));
+        let cancel = client.session_tasks.cancellation_token();
+        client
+            .session_tasks
+            .spawn(run_http_keepalive_with_limits(
+                client.http_client.clone(),
+                client.clock,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                cancel,
+                &POLYMARKET_CLOCK_SKEW_PAUSED,
+            ))
+            .unwrap();
+
+        // First probe succeeds and unpauses.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "first probe should unpause");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Second probe reaches server and hangs in-flight well past the 200ms stale deadline.
+        tokio::time::timeout(Duration::from_secs(2), second_started.notified())
+            .await
+            .expect("second probe should reach server");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "stale-probe deadline should re-pause while second probe hangs in-flight"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Disconnect still cancels the hung in-flight probe cleanly.
+        let shutdown_started = Instant::now();
+        client.disconnect_client().await.unwrap();
+        assert!(
+            shutdown_started.elapsed() < TASK_SESSION_GRACEFUL_SHUTDOWN_TIMEOUT,
+            "hung keepalive probe should cancel gracefully before forced abort"
+        );
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_pauses_at_stale_deadline_during_tick_sleep() {
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode, header::DATE},
+            routing::get,
+        };
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+
+        let router = Router::new().route(
+            "/version",
+            get(|| async {
+                let mut headers = HeaderMap::new();
+                let date = format_http_date(jiff::Timestamp::now());
+                headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
+                (StatusCode::OK, headers, r#"{"version":2}"#)
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = test_client_with_keepalive(&format!("http://{addr}"), Some(60));
+        let cancel = client.session_tasks.cancellation_token();
+        client
+            .session_tasks
+            .spawn(run_http_keepalive_with_limits(
+                client.http_client.clone(),
+                client.clock,
+                Duration::from_secs(60),
+                Duration::from_millis(150),
+                cancel,
+                &POLYMARKET_CLOCK_SKEW_PAUSED,
+            ))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "first probe should unpause");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // While sleeping for the 60s tick, the 150ms stale deadline must pause entries.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "stale-probe deadline should pause during tick wait when interval > max_stale_age"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        client.await_session_tasks().await.unwrap();
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_cancels_in_flight_probe_on_disconnect() {
+        use axum::{Router, routing::get};
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let hanging_router = Router::new().route(
+            "/version",
+            get({
+                let started = Arc::clone(&started);
+                move || {
+                    let started = Arc::clone(&started);
+                    async move {
+                        started.notify_one();
+                        std::future::pending::<&'static str>().await
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, hanging_router).await;
+        });
+
+        let mut hanging_client = test_client_with_keepalive(&format!("http://{addr}"), Some(60));
+        hanging_client.start_http_keepalive_task().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("in-flight probe should reach server");
+
+        let shutdown_started = Instant::now();
+        hanging_client.disconnect_client().await.unwrap();
+        assert!(
+            shutdown_started.elapsed() < TASK_SESSION_GRACEFUL_SHUTDOWN_TIMEOUT,
+            "in-flight keepalive probe should cancel gracefully before forced abort"
+        );
+        server.abort();
     }
 }
