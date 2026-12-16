@@ -132,6 +132,7 @@ impl Drop for DisconnectGuard<'_> {
 
         self.client.pending_tasks.abort();
         self.client.session_tasks.abort();
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
         self.client.ws_client.abort();
         self.client.core.set_disconnected();
         log::warn!(
@@ -161,6 +162,7 @@ impl PolymarketExecutionClient {
     fn start_http_keepalive_task(&self) -> anyhow::Result<()> {
         let Some(interval_secs) = self.config.http_keepalive_interval_secs.filter(|&s| s > 0)
         else {
+            POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
             return Ok(());
         };
 
@@ -169,13 +171,16 @@ impl PolymarketExecutionClient {
         let clock = self.clock;
         let cancel = self.session_tasks.cancellation_token();
 
-        self.session_tasks.spawn(run_http_keepalive(
+        if let Err(e) = self.session_tasks.spawn(run_http_keepalive(
             http,
             clock,
             interval_secs,
             cancel,
             &POLYMARKET_CLOCK_SKEW_PAUSED,
-        ))?;
+        )) {
+            POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -673,6 +678,7 @@ impl PolymarketExecutionClient {
         if let Err(e) = self.await_pending_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
         self.core.set_disconnected();
 
         if self.shutdown_errors.is_empty() {
@@ -1040,6 +1046,7 @@ impl PolymarketExecutionClient {
         self.stopping.store(true, Ordering::Release);
         self.session_tasks.begin_shutdown();
         self.pending_tasks.begin_shutdown();
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
         self.clear_order_event_subscription();
         self.clear_position_event_subscription();
         self.clear_settlement_observers();
@@ -1058,6 +1065,7 @@ impl PolymarketExecutionClient {
         self.stopping.store(true, Ordering::Release);
         self.session_tasks.begin_shutdown();
         self.pending_tasks.begin_shutdown();
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
         self.ws_client.begin_shutdown();
         self.core.set_disconnected();
         self.clear_order_event_subscription();
@@ -1263,6 +1271,7 @@ impl PolymarketExecutionClient {
         .await;
         let _ = tokio::time::timeout_at(join_deadline, self.ws_client.disconnect()).await;
         self.finish_interrupted_modifies();
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(false, Ordering::Release);
         self.core.set_disconnected();
     }
 }
@@ -1372,6 +1381,14 @@ async fn run_http_keepalive_with_limits(
     cancel: CancellationToken,
     paused: &'static AtomicBool,
 ) {
+    struct PauseResetOnExit<'a>(&'a AtomicBool);
+    impl Drop for PauseResetOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _reset_on_exit = PauseResetOnExit(paused);
+
     let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut consecutive_failures: u32 = 0;
@@ -5695,6 +5712,164 @@ mod tests {
             shutdown_started.elapsed() < TASK_SESSION_GRACEFUL_SHUTDOWN_TIMEOUT,
             "in-flight keepalive probe should cancel gracefully before forced abort"
         );
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "disconnecting client must clear POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
         server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_cancel_and_abort_reset_paused_to_false() {
+        use axum::{Router, routing::get};
+
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let hanging_router = Router::new().route(
+            "/version",
+            get({
+                let started = Arc::clone(&started);
+                move || {
+                    let started = Arc::clone(&started);
+                    async move {
+                        started.notify_one();
+                        std::future::pending::<&'static str>().await
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, hanging_router).await;
+        });
+
+        let client = test_client_with_keepalive(&format!("http://{addr}"), Some(60));
+
+        // 1) CancellationToken cancel while paused == true resets paused to false.
+        let cancel_flag: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_http_keepalive_with_limits(
+            client.http_client.clone(),
+            client.clock,
+            Duration::from_secs(60),
+            CLOCK_SKEW_MAX_STALE_AGE,
+            cancel.clone(),
+            cancel_flag,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("keepalive probe should start");
+        assert!(cancel_flag.load(Ordering::Acquire));
+        cancel.cancel();
+        task.await.unwrap();
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "cancelling run_http_keepalive_with_limits must reset paused to false"
+        );
+
+        // 2) Forced JoinHandle abort while paused == true also drops the RAII guard and resets paused.
+        let abort_flag: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
+        let abort_cancel = CancellationToken::new();
+        let abort_task = tokio::spawn(run_http_keepalive_with_limits(
+            client.http_client.clone(),
+            client.clock,
+            Duration::from_secs(60),
+            CLOCK_SKEW_MAX_STALE_AGE,
+            abort_cancel,
+            abort_flag,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("second keepalive probe should start");
+        assert!(abort_flag.load(Ordering::Acquire));
+        abort_task.abort();
+        let _ = abort_task.await;
+        assert!(
+            !abort_flag.load(Ordering::Acquire),
+            "aborting run_http_keepalive_with_limits must reset paused to false via Drop guard"
+        );
+
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::none(None)]
+    #[case::zero(Some(0))]
+    #[tokio::test]
+    async fn http_keepalive_disabled_clears_previously_latched_pause(
+        #[case] interval_secs: Option<u64>,
+    ) {
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+
+        let client = test_client_with_keepalive("http://127.0.0.1:3000", interval_secs);
+        client.start_http_keepalive_task().unwrap();
+
+        assert_eq!(client.session_tasks.len(), 0);
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "disabled keepalive must clear pre-latched POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn http_keepalive_stop_reset_teardown_and_disconnect_guard_clear_pause() {
+        let _lock = CLOCK_SKEW_TEST_LOCK.lock().await;
+        let _reset = ClockSkewPauseResetGuard;
+
+        let mut client = test_client_with_keepalive("http://127.0.0.1:3000", Some(60));
+
+        // 1) stop_client clears POLYMARKET_CLOCK_SKEW_PAUSED synchronously.
+        client.start_client();
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+        client.stop_client();
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "stop_client must synchronously clear POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
+
+        // 2) reset_client clears POLYMARKET_CLOCK_SKEW_PAUSED synchronously.
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+        client.reset_client();
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "reset_client must synchronously clear POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
+
+        // 3) teardown_partial_connect clears POLYMARKET_CLOCK_SKEW_PAUSED.
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+        client.teardown_partial_connect().await.unwrap();
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "teardown_partial_connect must clear POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
+
+        // 4) force_stop_transports clears POLYMARKET_CLOCK_SKEW_PAUSED.
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+        client.force_stop_transports().await;
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "force_stop_transports must clear POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
+
+        // 5) Armed DisconnectGuard::drop clears POLYMARKET_CLOCK_SKEW_PAUSED synchronously.
+        POLYMARKET_CLOCK_SKEW_PAUSED.store(true, Ordering::Release);
+        {
+            let _guard = DisconnectGuard {
+                client: &mut client,
+                armed: true,
+            };
+        }
+        assert!(
+            !POLYMARKET_CLOCK_SKEW_PAUSED.load(Ordering::Acquire),
+            "armed DisconnectGuard::drop must clear POLYMARKET_CLOCK_SKEW_PAUSED"
+        );
     }
 }
