@@ -53,7 +53,7 @@ use super::{
         SettlementLeg, SettlementRecord, SettlementState, UncertainOrder, UncertainOrderKind,
     },
 };
-use crate::common::enums::PolymarketTradeStatus;
+use crate::{common::enums::PolymarketTradeStatus, execution::parse::is_compressed_taker_trade_id};
 
 #[derive(Default)]
 pub(crate) struct CollectedFillReports {
@@ -1863,9 +1863,11 @@ fn observed_leg_mut<'a>(
 
 /// Derives the venue trade key for an observed core event.
 ///
-/// Trade-sourced fills carry the raw venue trade ID in `info["id"]`, and a taker leg's trade ID
-/// is the venue trade ID itself. A maker fill rebuilt from a fill report carries only its
-/// composite leg trade ID, which is not invertible, so it has no derivable key.
+/// Trade-sourced fills carry the raw venue trade ID in `info["id"]`, and an uncompressed taker
+/// leg's trade ID is the venue trade ID itself. Maker fills and compressed taker fills (whose raw
+/// venue trade ID exceeded 36 bytes) rebuilt from fill reports carry only a composite leg trade
+/// ID, which is not invertible, so they have no derivable key and remain unbound until venue
+/// evidence arrives.
 fn observed_trade_key(fill: &OrderFilled) -> Option<String> {
     if let Some(id) = fill
         .info
@@ -1875,7 +1877,9 @@ fn observed_trade_key(fill: &OrderFilled) -> Option<String> {
         return Some(id.to_string());
     }
 
-    (fill.liquidity_side == LiquiditySide::Taker).then(|| fill.trade_id.to_string())
+    (fill.liquidity_side == LiquiditySide::Taker
+        && !is_compressed_taker_trade_id(fill.trade_id.as_str(), fill.venue_order_id.as_str()))
+    .then(|| fill.trade_id.to_string())
 }
 
 fn observed_leg(fill: &OrderFilled, hydrated: bool) -> SettlementLeg {
@@ -3889,6 +3893,47 @@ pub(crate) mod tests {
         assert_eq!(record_count, 0);
         assert_eq!(voided_trade_ids(&failed), vec![leg.trade_id]);
         assert_eq!(registry.record_count(), 1);
+    }
+
+    #[rstest]
+    fn test_unbound_compressed_v2_taker_fill_binds_to_venue_trade_evidence() {
+        const V2_TRADE_ID: &str =
+            "0x18f125bd0b8e88e35b11bac6e1685522556ffcbe0e2480e4e0a7b0f806c4c40d";
+        const V2_TAKER_ORDER_ID: &str =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+
+        let registry = live_registry();
+        let composite_id = make_composite_trade_id(V2_TRADE_ID, V2_TAKER_ORDER_ID);
+        let leg = admitted_leg(
+            V2_TAKER_ORDER_ID,
+            composite_id.as_str(),
+            LiquiditySide::Taker,
+        );
+
+        // Rebuilt from a FillReport (no info["id"]): compressed taker TradeId stays unbound
+        registry.observe_fill_applied(&applied_fill(&leg, None));
+        assert_eq!(
+            leg_application(&registry, &leg.trade_id),
+            Some(LegApplication::FillObserved)
+        );
+        assert_eq!(registry.record_count(), 0);
+
+        let v2_trade = AdmittedTrade {
+            venue_trade_id: V2_TRADE_ID.to_string(),
+            status: PolymarketTradeStatus::Failed,
+            legs: vec![leg],
+        };
+        assert!(registry.knows_trade(&v2_trade));
+
+        registry.admit_stream_trade(&v2_trade);
+        let failed = registry.admit_rest_result(&v2_trade);
+
+        assert_eq!(voided_trade_ids(&failed), vec![composite_id]);
+        assert_eq!(registry.record_count(), 1);
+        assert_eq!(
+            settlement_state(&registry, V2_TRADE_ID),
+            Some(SettlementState::RestFailed)
+        );
     }
 
     #[rstest]

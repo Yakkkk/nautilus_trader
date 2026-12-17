@@ -48,8 +48,9 @@ use crate::{
     },
     execution::{
         parse::{
-            composite_trade_id_value, compute_commission, compute_commission_unrounded,
-            determine_order_side, instrument_fee_exponent, instrument_taker_fee, parse_timestamp,
+            checked_taker_trade_id, composite_trade_id_value, compute_commission,
+            compute_commission_unrounded, determine_order_side, instrument_fee_exponent,
+            instrument_taker_fee, parse_timestamp,
         },
         reconciliation::{
             checked_venue_order_id, validate_instrument_binding, validate_price_evidence,
@@ -391,7 +392,7 @@ fn admit_taker_leg(
     validate_instrument_binding(instrument, trade.market, trade.outcome)?;
 
     let venue_order_id = checked_venue_order_id(trade.taker_order_id, "taker trade")?;
-    let trade_id = checked_trade_id(trade.id, "taker trade")?;
+    let trade_id = checked_taker_trade_id(trade.id, venue_order_id.as_str())?;
     let order_side = OrderSide::from(trade.side);
 
     let (last_qty, last_px, commission, taker_fee_basis) = if failed {
@@ -1656,6 +1657,99 @@ mod tests {
         assert_eq!(applied, expected);
         assert!(repeated.is_empty());
         assert!(registry.pending_resolutions().is_empty());
+    }
+
+    #[rstest]
+    fn taker_admits_v2_hex_trade_id_and_preserves_short_trade_id(
+        #[values(false, true)] rest: bool,
+    ) {
+        use nautilus_core::STACKSTR_CAPACITY;
+
+        use crate::execution::parse::make_composite_trade_id;
+
+        const V2_TRADE_ID: &str =
+            "0x18f125bd0b8e88e35b11bac6e1685522556ffcbe0e2480e4e0a7b0f806c4c40d";
+        const V2_TAKER_ORDER_ID: &str =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+        const V1_UUID_TRADE_ID: &str = "2d89666b-1a1e-5a75-b193-4eb3b454c757";
+
+        let instruments = instruments_with_protocol("v2");
+        let ctx = context(&instruments);
+
+        // V2 66-character 0x... hex taker trade ID compresses to a 36-character composite TradeId
+        let mut v2_trade = multilevel_trade(false, false);
+        v2_trade.id = V2_TRADE_ID.to_string();
+        v2_trade.taker_order_id = V2_TAKER_ORDER_ID.to_string();
+        let v2_report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&v2_trade).unwrap()).unwrap();
+        let v2_evidence = if rest {
+            TradeEvidence::Rest(&v2_report)
+        } else {
+            TradeEvidence::Stream(&v2_trade)
+        };
+
+        let admitted = admit_trade_evidence(v2_evidence, &ctx).unwrap();
+        let expected_trade_id = make_composite_trade_id(V2_TRADE_ID, V2_TAKER_ORDER_ID);
+        assert_eq!(admitted.venue_trade_id, V2_TRADE_ID);
+        assert_eq!(admitted.legs.len(), 1);
+        assert_eq!(admitted.legs[0].trade_id, expected_trade_id);
+        assert_eq!(admitted.legs[0].trade_id.as_str().len(), STACKSTR_CAPACITY);
+        assert_eq!(
+            admitted.legs[0].venue_order_id,
+            VenueOrderId::from(V2_TAKER_ORDER_ID)
+        );
+
+        // <= 36-byte taker trade ID continues to pass through verbatim
+        let mut short_trade = multilevel_trade(false, false);
+        short_trade.id = V1_UUID_TRADE_ID.to_string();
+        short_trade.taker_order_id = V2_TAKER_ORDER_ID.to_string();
+        let short_report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&short_trade).unwrap()).unwrap();
+        let short_evidence = if rest {
+            TradeEvidence::Rest(&short_report)
+        } else {
+            TradeEvidence::Stream(&short_trade)
+        };
+
+        let short_admitted = admit_trade_evidence(short_evidence, &ctx).unwrap();
+        assert_eq!(short_admitted.venue_trade_id, V1_UUID_TRADE_ID);
+        assert_eq!(
+            short_admitted.legs[0].trade_id,
+            TradeId::from(V1_UUID_TRADE_ID)
+        );
+    }
+
+    #[rstest]
+    fn taker_rejects_non_ascii_long_trade_id_without_panicking(#[values(false, true)] rest: bool) {
+        let instruments = instruments_with_protocol("v2");
+        let ctx = context(&instruments);
+
+        // Multi-byte UTF-8 character straddles byte index 27 where composite slicing occurs
+        let mut trade = multilevel_trade(false, false);
+        trade.id =
+            "0x18f125bd0b8e88e35b11bac6\u{e9}1685522556ffcbe0e2480e4e0a7b0f806c4c40d".to_string();
+        trade.taker_order_id =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd".to_string();
+        let report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&trade).unwrap()).unwrap();
+        let evidence = if rest {
+            TradeEvidence::Rest(&report)
+        } else {
+            TradeEvidence::Stream(&trade)
+        };
+
+        let result = admit_trade_evidence(evidence, &ctx);
+
+        assert!(
+            matches!(result, Err(AdmissionError::Invalid(_))),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid trade ID source")
+        );
     }
 
     fn maker_trade(sell: bool) -> PolymarketUserTrade {
