@@ -6283,7 +6283,7 @@ async fn test_generate_fill_reports_keeps_distinct_maker_legs_with_long_provider
 }
 
 #[rstest]
-#[case::taker_trade_id(false, "ttttttttttttttttttttttttttttttttttttt", None, "trade ID")]
+#[case::taker_trade_id(false, "tttttttttttttttttttttttttt\u{e9}ttttttttt", None, "trade ID")]
 #[case::maker_order_id(true, "maker-trade", Some("invalid-🦀-order"), "venue order ID")]
 #[case::maker_order_id_nul(true, "maker-trade", Some("maker\0id"), "trade ID")]
 #[case::maker_trade_id(true, "invalid-🦀-trade", None, "trade ID source")]
@@ -6369,7 +6369,7 @@ async fn test_generate_fill_reports_rejects_invalid_unscoped_taker_identifiers(
     if invalid_order_id {
         trade["taker_order_id"] = json!("invalid-🦀-order");
     } else {
-        trade["id"] = json!("ttttttttttttttttttttttttttttttttttttt");
+        trade["id"] = json!("tttttttttttttttttttttttttt\u{e9}ttttttttt");
     }
 
     *state.trades_response_override.lock().await = Some(json!({

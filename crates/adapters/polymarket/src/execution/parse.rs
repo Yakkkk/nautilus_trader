@@ -18,7 +18,8 @@
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
+    STACKSTR_CAPACITY, UUID4, UnixNanos,
+    correctness::check_valid_string_ascii,
     datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
 };
 use nautilus_model::{
@@ -99,6 +100,9 @@ pub fn determine_order_side(
     }
 }
 
+const COMPOSITE_TRADE_ID_PREFIX_LEN: usize = 27;
+const COMPOSITE_TRADE_ID_SUFFIX_LEN: usize = 8;
+
 /// Creates a composite trade ID bounded to 36 characters.
 ///
 /// When multiple orders are filled by a single market order, Polymarket sends one
@@ -111,14 +115,63 @@ pub fn make_composite_trade_id(trade_id: &str, venue_order_id: &str) -> TradeId 
 }
 
 pub(super) fn composite_trade_id_value(trade_id: &str, venue_order_id: &str) -> String {
-    let prefix_len = trade_id.len().min(27);
-    let suffix_len = venue_order_id.len().min(8);
+    let prefix_len = trade_id.len().min(COMPOSITE_TRADE_ID_PREFIX_LEN);
+    let suffix_len = venue_order_id.len().min(COMPOSITE_TRADE_ID_SUFFIX_LEN);
     let suffix_start = venue_order_id.len().saturating_sub(suffix_len);
     format!(
         "{}-{}",
         &trade_id[..prefix_len],
         &venue_order_id[suffix_start..]
     )
+}
+
+/// Derives a validated [`TradeId`] for a taker leg bounded to [`STACKSTR_CAPACITY`] bytes.
+///
+/// Trade IDs within [`STACKSTR_CAPACITY`] bytes (e.g. V1 UUIDs) are preserved verbatim.
+/// Longer ASCII trade IDs (e.g. V2 66-character `0x...` hex hashes) are compressed
+/// deterministically with the taker order ID via [`composite_trade_id_value`].
+pub(super) fn checked_taker_trade_id(
+    trade_id: &str,
+    venue_order_id: &str,
+) -> anyhow::Result<TradeId> {
+    if trade_id.len() <= STACKSTR_CAPACITY {
+        return TradeId::new_checked(trade_id)
+            .with_context(|| format!("taker trade has invalid trade ID {trade_id:?}"));
+    }
+
+    // The composite ID slices bytes, so both sources must be ASCII first
+    check_valid_string_ascii(trade_id, "trade.id")
+        .with_context(|| format!("taker trade {trade_id} has invalid trade ID source"))?;
+    anyhow::ensure!(
+        !trade_id.as_bytes().contains(&0),
+        "taker trade {trade_id:?} contains interior NUL byte",
+    );
+    check_valid_string_ascii(venue_order_id, "venue_order_id").with_context(|| {
+        format!("taker trade {trade_id} has invalid venue order ID {venue_order_id:?}")
+    })?;
+    anyhow::ensure!(
+        !venue_order_id.as_bytes().contains(&0),
+        "taker trade {trade_id:?} venue order ID {venue_order_id:?} contains interior NUL byte",
+    );
+    let composite = composite_trade_id_value(trade_id, venue_order_id);
+    TradeId::new_checked(&composite).with_context(|| {
+        format!("taker trade {trade_id} composite has invalid trade ID {composite:?}")
+    })
+}
+
+/// Returns `true` if `trade_id` has the compressed composite shape produced by
+/// [`checked_taker_trade_id`] for a raw venue trade ID longer than [`STACKSTR_CAPACITY`].
+pub(super) fn is_compressed_taker_trade_id(trade_id: &str, venue_order_id: &str) -> bool {
+    if venue_order_id.is_empty() {
+        return false;
+    }
+
+    let suffix_len = venue_order_id.len().min(COMPOSITE_TRADE_ID_SUFFIX_LEN);
+    let suffix = &venue_order_id.as_bytes()[venue_order_id.len() - suffix_len..];
+    let bytes = trade_id.as_bytes();
+    bytes.len() == COMPOSITE_TRADE_ID_PREFIX_LEN + 1 + suffix_len
+        && bytes[COMPOSITE_TRADE_ID_PREFIX_LEN] == b'-'
+        && &bytes[COMPOSITE_TRADE_ID_PREFIX_LEN + 1..] == suffix
 }
 
 /// Parses a [`PolymarketOpenOrder`] into an [`OrderStatusReport`].
@@ -221,22 +274,18 @@ pub(crate) fn parse_expiration_nanos(value: &str) -> Option<u64> {
     secs.checked_mul(NANOSECONDS_IN_SECOND)
 }
 
-// panics-doc-ok (transitive via validating identifier constructors)
 /// Parses a [`PolymarketTradeReport`] into a [`FillReport`].
 ///
 /// Produces one fill report for the overall trade. The `trade_id` is
-/// derived from the Polymarket trade ID. Commission is computed from the
+/// derived from the Polymarket trade ID (compressed with the taker order ID
+/// when the raw trade ID exceeds 36 bytes). Commission is computed from the
 /// instrument's effective taker fee rate, fee exponent, and fill notional.
 ///
 /// # Errors
 ///
-/// Returns an error if the price or quantity cannot be represented by its domain type,
-/// fee inputs are invalid, fee arithmetic overflows, or commission cannot be represented
-/// as [`Money`].
-///
-/// # Panics
-///
-/// Panics if the trade identifiers are invalid.
+/// Returns an error if the taker venue order ID or trade ID is invalid, the price or
+/// quantity cannot be represented by its domain type, fee inputs are invalid, fee
+/// arithmetic overflows, or commission cannot be represented as [`Money`].
 #[expect(clippy::too_many_arguments)]
 pub fn parse_fill_report(
     trade: &PolymarketTradeReport,
@@ -250,14 +299,17 @@ pub fn parse_fill_report(
     fee_exponent: Decimal,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    let venue_order_id =
+        super::reconciliation::checked_venue_order_id(&trade.taker_order_id, "taker trade")?;
+    let trade_id = checked_taker_trade_id(&trade.id, venue_order_id.as_str())?;
     parse_validated_fill_report(
         trade,
         TakerFillParseContext {
             instrument_id,
             account_id,
             client_order_id,
-            venue_order_id: VenueOrderId::from(trade.taker_order_id.as_str()),
-            trade_id: TradeId::from(trade.id.as_str()),
+            venue_order_id,
+            trade_id,
             price_precision,
             size_precision,
             currency,
@@ -2276,6 +2328,170 @@ mod tests {
 
         assert_eq!(report.liquidity_side, LiquiditySide::Taker);
         assert_eq!(report.commission.as_decimal(), dec!(0.04687));
+    }
+
+    #[rstest]
+    fn test_parse_fill_report_compresses_v2_hex_taker_trade_id() {
+        const V2_TRADE_ID: &str =
+            "0x18f125bd0b8e88e35b11bac6e1685522556ffcbe0e2480e4e0a7b0f806c4c40d";
+        const V2_TAKER_ORDER_ID: &str =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+
+        let path = "test_data/http_trade_report.json";
+        let content = std::fs::read_to_string(path).expect("Failed to read test data");
+        let mut trade: PolymarketTradeReport =
+            serde_json::from_str(&content).expect("Failed to parse test data");
+        trade.id = V2_TRADE_ID.to_string();
+        trade.taker_order_id = V2_TAKER_ORDER_ID.to_string();
+
+        let report = parse_fill_report(
+            &trade,
+            InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+            AccountId::from("POLYMARKET-001"),
+            None,
+            4,
+            6,
+            Currency::pUSD(),
+            Decimal::ZERO,
+            dec!(1),
+            UnixNanos::from(1_000_000_000_u64),
+        )
+        .expect("V2 66-char hex taker trade ID must parse without panicking");
+
+        let expected = make_composite_trade_id(V2_TRADE_ID, V2_TAKER_ORDER_ID);
+        assert_eq!(report.trade_id, expected);
+        assert_eq!(report.trade_id.as_str().len(), STACKSTR_CAPACITY);
+        assert_eq!(report.venue_order_id, VenueOrderId::from(V2_TAKER_ORDER_ID));
+
+        // Non-ASCII > 36-byte trade ID returns an error instead of panicking on char boundary
+        trade.id =
+            "0x18f125bd0b8e88e35b11bac6\u{e9}1685522556ffcbe0e2480e4e0a7b0f806c4c40d".to_string();
+        let err = parse_fill_report(
+            &trade,
+            InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+            AccountId::from("POLYMARKET-001"),
+            None,
+            4,
+            6,
+            Currency::pUSD(),
+            Decimal::ZERO,
+            dec!(1),
+            UnixNanos::from(1_000_000_000_u64),
+        )
+        .expect_err("non-ASCII long taker trade ID must return an error");
+        assert!(err.to_string().contains("invalid trade ID source"), "{err}");
+
+        // Interior NUL in > 36-byte trade ID (including past byte 27) returns an error
+        trade.id =
+            "0x18f125bd0b8e88e35b11bac6e1685522556f\0cbe0e2480e4e0a7b0f806c4c40d".to_string();
+        let nul_err = parse_fill_report(
+            &trade,
+            InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+            AccountId::from("POLYMARKET-001"),
+            None,
+            4,
+            6,
+            Currency::pUSD(),
+            Decimal::ZERO,
+            dec!(1),
+            UnixNanos::from(1_000_000_000_u64),
+        )
+        .expect_err("interior NUL in long taker trade ID must return an error");
+        assert!(nul_err.to_string().contains("interior NUL byte"), "{nul_err}");
+
+        // Empty or non-ASCII taker_order_id returns an error instead of panicking
+        trade.id = V2_TRADE_ID.to_string();
+        for invalid_order_id in ["", "invalid-🦀-order"] {
+            trade.taker_order_id = invalid_order_id.to_string();
+            let err = parse_fill_report(
+                &trade,
+                InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+                AccountId::from("POLYMARKET-001"),
+                None,
+                4,
+                6,
+                Currency::pUSD(),
+                Decimal::ZERO,
+                dec!(1),
+                UnixNanos::from(1_000_000_000_u64),
+            )
+            .expect_err("invalid taker_order_id must return an error");
+            assert!(err.to_string().contains("invalid venue order ID"), "{err}");
+        }
+
+        // Interior NUL in taker_order_id outside the last 8 bytes returns an error
+        trade.taker_order_id = "0x9f12\0abcdef12345678".to_string();
+        let order_nul_err = parse_fill_report(
+            &trade,
+            InstrumentId::from("TEST-TOKEN.POLYMARKET"),
+            AccountId::from("POLYMARKET-001"),
+            None,
+            4,
+            6,
+            Currency::pUSD(),
+            Decimal::ZERO,
+            dec!(1),
+            UnixNanos::from(1_000_000_000_u64),
+        )
+        .expect_err("interior NUL in taker_order_id must return an error");
+        assert!(
+            order_nul_err.to_string().contains("interior NUL byte"),
+            "{order_nul_err}"
+        );
+    }
+
+    #[rstest]
+    fn test_is_compressed_taker_trade_id() {
+        const V2_TRADE_ID: &str =
+            "0x18f125bd0b8e88e35b11bac6e1685522556ffcbe0e2480e4e0a7b0f806c4c40d";
+        const LONG_ORDER_ID: &str =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+        const SHORT_ORDER_ID: &str = "0x1234";
+        const V1_UUID_TRADE_ID: &str = "2d89666b-1a1e-5a75-b193-4eb3b454c757";
+
+        // Empty venue_order_id must never classify as compressed, even with trailing '-' at byte 27
+        assert!(!is_compressed_taker_trade_id(
+            "0x18f125bd0b8e88e35b11bac6e-",
+            ""
+        ));
+        assert!(!is_compressed_taker_trade_id(V1_UUID_TRADE_ID, ""));
+
+        // Standard 36-char V1 UUID has a hex digit at byte 27, not '-'
+        assert!(!is_compressed_taker_trade_id(
+            V1_UUID_TRADE_ID,
+            LONG_ORDER_ID
+        ));
+        assert!(!is_compressed_taker_trade_id(
+            V1_UUID_TRADE_ID,
+            "b454c757"
+        ));
+
+        // Compressed V2 taker ID with >= 8 char venue_order_id (36 bytes total)
+        let compressed_long = checked_taker_trade_id(V2_TRADE_ID, LONG_ORDER_ID).unwrap();
+        assert_eq!(compressed_long.as_str().len(), STACKSTR_CAPACITY);
+        assert!(is_compressed_taker_trade_id(
+            compressed_long.as_str(),
+            LONG_ORDER_ID
+        ));
+        assert!(!is_compressed_taker_trade_id(
+            compressed_long.as_str(),
+            "0x00000000"
+        ));
+
+        // Compressed V2 taker ID with < 8 char venue_order_id (27 + 1 + 6 = 34 bytes)
+        let compressed_short = checked_taker_trade_id(V2_TRADE_ID, SHORT_ORDER_ID).unwrap();
+        assert_eq!(
+            compressed_short.as_str().len(),
+            COMPOSITE_TRADE_ID_PREFIX_LEN + 1 + SHORT_ORDER_ID.len()
+        );
+        assert!(is_compressed_taker_trade_id(
+            compressed_short.as_str(),
+            SHORT_ORDER_ID
+        ));
+        assert!(!is_compressed_taker_trade_id(
+            compressed_short.as_str(),
+            "0x9999"
+        ));
     }
 
     // Taker legs of on-chain `OrderFilled` events; see `chain_order_filled_taker_fees.source.md`

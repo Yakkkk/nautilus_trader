@@ -4591,4 +4591,222 @@ mod tests {
             ),
         );
     }
+
+    #[tokio::test]
+    async fn test_recover_open_order_fills_skips_cached_v2_hex_taker_composite_trade_id() {
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{Json, Router, routing::get};
+        use nautilus_model::{
+            enums::{AccountType, LiquiditySide, OmsType},
+            events::OrderFilled,
+            identifiers::{ClientId, StrategyId, TraderId},
+            orders::builder::OrderTestBuilder,
+            types::Money,
+        };
+
+        use crate::{
+            common::{
+                credential::Credential,
+                enums::{PolymarketOrderStatus, PolymarketOrderType},
+            },
+            execution::parse::make_composite_trade_id,
+        };
+
+        const V2_TRADE_ID: &str =
+            "0x18f125bd0b8e88e35b11bac6e1685522556ffcbe0e2480e4e0a7b0f806c4c40d";
+        const V2_TAKER_ORDER_ID: &str =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+
+        let trade_fetches = Arc::new(AtomicUsize::new(0));
+        let router = Router::new().route(
+            "/data/trades",
+            get({
+                let fetches = Arc::clone(&trade_fetches);
+                move || {
+                    let fetches = Arc::clone(&fetches);
+                    async move {
+                        fetches.fetch_add(1, Ordering::AcqRel);
+                        Json(serde_json::json!({ "data": [], "next_cursor": "LTE=" }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let credential =
+            Credential::new("test-key".into(), "dGVzdA==".into(), "test-pass".into()).unwrap();
+        let http_client = PolymarketClobHttpClient::new(
+            credential,
+            "0x1111111111111111111111111111111111111111".to_string(),
+            Some(format!("http://{addr}")),
+            5,
+        )
+        .unwrap();
+
+        let instruments = test_instruments();
+        let instrument = instruments.get_cloned(&Ustr::from(TEST_TOKEN_ID)).unwrap();
+        let ctx = test_fill_context();
+        let venue_order_id = VenueOrderId::from(V2_TAKER_ORDER_ID);
+        let composite_trade_id = make_composite_trade_id(V2_TRADE_ID, V2_TAKER_ORDER_ID);
+
+        // Confirm build_fill_reports_from_trades admits the 66-char V2 taker trade with the same ID
+        let mut trade = confirmed_taker_trade();
+        trade.id = V2_TRADE_ID.to_string();
+        trade.taker_order_id = V2_TAKER_ORDER_ID.to_string();
+        let (built_fills, _) = build_fill_reports_from_trades(
+            std::slice::from_ref(&trade),
+            &ctx,
+            &instruments,
+            FillReportScope::new(None, None),
+            UnixNanos::from(10),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(built_fills.len(), 1);
+        assert_eq!(built_fills[0].trade_id, composite_trade_id);
+
+        // Cache an open order already holding the applied composite V2 taker fill
+        let client_order_id = ClientOrderId::from("O-V2-OPEN");
+        let mut cached_order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.000000"))
+            .price(Price::from("0.5000"))
+            .build();
+        cached_order
+            .apply(OrderEventAny::Submitted(
+                nautilus_model::events::OrderSubmitted::new(
+                    TraderId::from("TESTER-001"),
+                    StrategyId::from("S-001"),
+                    instrument.id(),
+                    client_order_id,
+                    ctx.account_id,
+                    nautilus_core::UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(1),
+                ),
+            ))
+            .unwrap();
+        cached_order
+            .apply(OrderEventAny::Accepted(
+                nautilus_model::events::OrderAccepted::new(
+                    TraderId::from("TESTER-001"),
+                    StrategyId::from("S-001"),
+                    instrument.id(),
+                    client_order_id,
+                    venue_order_id,
+                    ctx.account_id,
+                    nautilus_core::UUID4::new(),
+                    UnixNanos::from(2),
+                    UnixNanos::from(2),
+                    false,
+                ),
+            ))
+            .unwrap();
+        cached_order
+            .apply(OrderEventAny::Filled(OrderFilled::new(
+                TraderId::from("TESTER-001"),
+                StrategyId::from("S-001"),
+                instrument.id(),
+                client_order_id,
+                venue_order_id,
+                ctx.account_id,
+                composite_trade_id,
+                OrderSide::Buy,
+                OrderType::Limit,
+                Quantity::from("5.000000"),
+                Price::from("0.5000"),
+                ctx.pusd,
+                LiquiditySide::Taker,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(3),
+                UnixNanos::from(3),
+                false,
+                None,
+                Some(Money::zero(ctx.pusd)),
+                None,
+            )))
+            .unwrap();
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_order(cached_order, None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_venue_order_id(&client_order_id, &venue_order_id, false)
+            .unwrap();
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            ClientId::from("POLYMARKET"),
+            *crate::common::consts::POLYMARKET_VENUE,
+            OmsType::Netting,
+            ctx.account_id,
+            AccountType::Cash,
+            None,
+            cache,
+        );
+
+        let open_order = PolymarketOpenOrder {
+            id: V2_TAKER_ORDER_ID.to_string(),
+            status: PolymarketOrderStatus::Live,
+            owner: ctx.api_key.to_string(),
+            maker_address: ctx.user_address.to_string(),
+            market: Ustr::from(TEST_CONDITION_ID),
+            asset_id: Ustr::from(TEST_TOKEN_ID),
+            side: PolymarketOrderSide::Buy,
+            original_size: dec!(10),
+            size_matched: dec!(5),
+            price: dec!(0.5),
+            outcome: PolymarketOutcome::yes(),
+            expiration: None,
+            order_type: PolymarketOrderType::GTC,
+            associate_trades: Some(vec![V2_TRADE_ID.to_string()]),
+            created_at: 1,
+        };
+        let order_report = OrderStatusReport::new(
+            ctx.account_id,
+            instrument.id(),
+            Some(client_order_id),
+            venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::PartiallyFilled,
+            Quantity::from("10.000000"),
+            Quantity::from("5.000000"),
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+            UnixNanos::from(10),
+            None,
+        );
+
+        let recovered = recover_open_order_fills(
+            &http_client,
+            std::slice::from_ref(&open_order),
+            std::slice::from_ref(&order_report),
+            &[],
+            &ctx,
+            &instruments,
+            UnixNanos::from(10),
+            &core,
+        )
+        .await
+        .unwrap();
+
+        assert!(recovered.is_empty());
+        assert_eq!(trade_fetches.load(Ordering::Acquire), 0);
+
+        server.abort();
+    }
 }

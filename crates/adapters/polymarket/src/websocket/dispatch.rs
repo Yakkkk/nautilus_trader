@@ -8078,4 +8078,122 @@ mod tests {
             other => panic!("expected order event, was {other:?}"),
         }
     }
+
+    #[rstest]
+    fn test_v2_hex_taker_fill_lifecycle_resolves_and_unblocks_reports() {
+        use crate::execution::{
+            parse::make_composite_trade_id, settlement::admission::TakerFeeBasisLookup,
+        };
+
+        const V2_TRADE_ID: &str =
+            "0x18f125bd0b8e88e35b11bac6e1685522556ffcbe0e2480e4e0a7b0f806c4c40d";
+        const V2_TAKER_ORDER_ID: &str =
+            "0x9f1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+
+        let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
+        trade.id = V2_TRADE_ID.to_string();
+        trade.taker_order_id = V2_TAKER_ORDER_ID.to_string();
+        trade.status = PolymarketTradeStatus::Matched;
+        trade.trader_side = PolymarketLiquiditySide::Taker;
+
+        let venue_order_id = VenueOrderId::from(V2_TAKER_ORDER_ID);
+        let expected_trade_id = make_composite_trade_id(V2_TRADE_ID, V2_TAKER_ORDER_ID);
+        let instrument = instrument_for_trade(&trade);
+
+        let token_instruments = AtomicMap::new();
+        token_instruments.insert(trade.asset_id, instrument.clone());
+        let fill_tracker = OrderFillTrackerMap::new();
+        fill_tracker.register(
+            venue_order_id,
+            Quantity::from("25.000000"),
+            OrderSide::Buy,
+            instrument.id(),
+            instrument.size_precision(),
+            instrument.price_precision(),
+        );
+        let pending_submits = PendingSubmitTracker::default();
+        pending_submits.insert(venue_order_id, ClientOrderId::from("O-V2-TAKER"));
+        let order_contexts = OrderContextRegistry::default();
+        register_context(
+            &order_contexts,
+            venue_order_id,
+            instrument.id(),
+            "O-V2-TAKER",
+        );
+
+        let mut emitter = test_emitter();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
+        settlement.mark_live();
+        settlement.note_order_submitted(venue_order_id);
+
+        let ctx = WsDispatchContext {
+            signer_type: PolymarketSignerType::Owner,
+            token_instruments: &token_instruments,
+            fill_tracker: &fill_tracker,
+            settlement: &settlement,
+            pending_submits: &pending_submits,
+            order_contexts: &order_contexts,
+            emitter: &emitter,
+            account_id: AccountId::from("POLY-001"),
+            clock: nautilus_core::time::get_atomic_clock_realtime(),
+            user_address: trade.maker_address.as_str(),
+            user_api_key: trade.owner.as_str(),
+        };
+        let mut state = WsDispatchState::default();
+
+        // 1. MATCHED admits the 66-char hex taker trade and emits OrderFilled with the 36-char ID
+        assert!(
+            dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state).is_none()
+        );
+        let events: Vec<ExecutionEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let filled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill.clone()),
+                _ => None,
+            })
+            .expect("expected OrderFilled for V2 hex taker trade");
+        assert_eq!(filled.trade_id, expected_trade_id);
+        assert_eq!(filled.trade_id.as_str().len(), 36);
+        assert_eq!(filled.venue_order_id, venue_order_id);
+        assert_eq!(
+            filled
+                .info
+                .as_ref()
+                .and_then(|info| info.get(&Ustr::from("id"))),
+            Some(&Ustr::from(V2_TRADE_ID))
+        );
+        assert!(
+            settlement
+                .taker_fee_basis(V2_TRADE_ID, &venue_order_id)
+                .is_some()
+        );
+
+        // Core applies the fill; settlement transitions to FillObserved
+        assert!(settlement.observe_fill_applied(&filled).is_none());
+
+        // 2. CONFIRMED transitions cleanly, triggers account refresh, and unblocks reports
+        let mut confirmed = trade;
+        confirmed.status = PolymarketTradeStatus::Confirmed;
+        assert!(
+            dispatch_user_message(&UserWsMessage::Trade(confirmed), &ctx, &mut state).is_some()
+        );
+        assert!(receiver.try_recv().is_err());
+
+        assert!(settlement.is_trade_confirmed(V2_TRADE_ID));
+        assert!(settlement.confirmed_fills().contains(&expected_trade_id));
+        assert!(settlement.pending_resolutions().is_empty());
+        assert!(
+            settlement
+                .ensure_resolved(None, "position status reports")
+                .is_ok()
+        );
+        assert!(
+            settlement
+                .ensure_order_resolved(&venue_order_id, "QueryOrder")
+                .is_ok()
+        );
+    }
 }
